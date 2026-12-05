@@ -1,0 +1,26 @@
+# Local Android SDK / JDK / Gradle toolchain & backups
+.toolchain/
+backups/
+
+# Build outputs & APK binaries (publish APKs via GitHub Releases)
+dist/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+
+# Generated WebView assets (copied from www/ by build_apk.ps1)
+android/app/src/main/assets/www/
+
+# Release signing secrets (NEVER commit to a public repo)
+*.jks
+*.keystore
+android/keystore.properties
+
+# OS / Editor / Python cache
+.DS_Store
+Thumbs.db
+.idea/
+*.iml
+__pycache__/
+*.pyc
