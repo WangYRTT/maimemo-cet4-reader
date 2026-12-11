@@ -44,6 +44,7 @@ import {
   testMaiMemoConnection,
 } from './maimemo.js';
 import {
+  EXAM_PROFILES,
   analyzeParagraphWithLLM,
   buildArticlePrompt,
   buildExtraQuestionsPrompt,
@@ -52,11 +53,21 @@ import {
   extractOrRepairJson,
   extractSynonymsFromArticleWithLLM,
   extractVocabFromImageWithLLM,
+  getExamProfile,
   gradeTranslationWithLLM,
   gradeWritingWithLLM,
   lookupWordWithLLM,
   recognizeHandwrittenEssayWithLLM,
 } from './llm.js';
+import {
+  downloadAndParsePack,
+  fetchCloudCatalog,
+  getEffectiveCloudBaseUrl,
+  groupArticlesIntoLibraryEntries,
+  mergeCloudPackIntoState,
+  normalizeCloudBaseUrl,
+} from './cloud.js';
+import { resolveDefaultCloudUrl, sanitizeEndpointText } from './vault.js';
 
 let state = defaultState();
 let ui = {
@@ -80,7 +91,7 @@ let ui = {
   fontSizePx: 17,
   quizUserAnswers: {},
   quizGraded: {},
-  quizWrongOnly: false,
+  quizWrongOnlyKeys: new Set(),
   matchingRefExpanded: true,
   isSpeakingArticle: false,
   speakingParaIdx: null,
@@ -107,6 +118,21 @@ let ui = {
   isGenerating: false,
   batchStopRequested: false,
   pendingBatches: null,
+  cloudCatalog: null,
+  cloudExamFilter: 'all',
+  cloudSearch: '',
+  cloudLoading: false,
+  cloudError: '',
+  listeningAudio: null,
+  listeningAudioSrc: '',
+  listeningAudioBoundUrl: '',
+  listeningRate: 1.0,
+  listeningCueIdx: -1,
+  listeningPlayingCues: false,
+  listeningCues: [],
+  listeningShowScript: false,
+  scrollPositions: {},
+  _lastRenderedReadKey: '',
 };
 
 function debounce(fn, wait = 140) {
@@ -117,21 +143,87 @@ function debounce(fn, wait = 140) {
   };
 }
 
+const QUIZ_TYPE_LABELS = {
+  careful_reading: '阅读',
+  banked_cloze: '选词',
+  cloze_mc: '完形',
+  paragraph_matching: '匹配',
+  new_type: '新题',
+  listening: '听力',
+  translation: '翻译',
+  writing: '写作',
+};
+
+function getQuizTypeOrderForArticle(article) {
+  const base = [...(getExamProfile(article?.exam_type || 'cet4').quizOrder || [])];
+  const qObj = article?.questions || {};
+  for (const k of Object.keys(qObj)) {
+    if (qObj[k] && QUIZ_TYPE_LABELS[k] && !base.includes(k)) {
+      base.push(k);
+    }
+  }
+  if (article?.is_past_paper) {
+    const present = base.filter((k) => Boolean(qObj[k]));
+    if (present.length) return present;
+  }
+  return base;
+}
+
+function pickDefaultQuizTypeForArticle(article) {
+  const order = getQuizTypeOrderForArticle(article);
+  const qObj = article?.questions || {};
+  return order.find((k) => Boolean(qObj[k])) || order[0] || 'careful_reading';
+}
+
+function pickDefaultSubModeForArticle(article) {
+  if (!article) return 'article';
+  const q = article.questions || {};
+  if (q.listening && (!article.paragraphs || article.paragraphs.length <= 2)) return 'quiz';
+  if (article.is_past_paper) {
+    if (q.listening || q.writing || q.translation || q.banked_cloze || q.cloze_mc || q.new_type) {
+      return 'quiz';
+    }
+  }
+  return 'article';
+}
+
+function isQuizWrongOnly(stateKey) {
+  return ui.quizWrongOnlyKeys.has(stateKey);
+}
+
+function setQuizWrongOnly(stateKey, val) {
+  if (val) ui.quizWrongOnlyKeys.add(stateKey);
+  else ui.quizWrongOnlyKeys.delete(stateKey);
+}
+
 function hydrateQuizProgressFromState() {
   const qp = state.quizProgress || {};
   ui.quizUserAnswers = {};
   ui.quizGraded = {};
+  ui.quizTimers = {};
   for (const [k, v] of Object.entries(qp)) {
     if (v && typeof v === 'object') {
       if (v.answers) ui.quizUserAnswers[k] = { ...v.answers };
       if (v.graded) ui.quizGraded[k] = true;
+      if (!v.graded && Number(v.timerMs) > 0) {
+        ui.quizTimers[k] = {
+          elapsedMs: Number(v.timerMs),
+          runningSince: null,
+          paused: Boolean(v.timerPaused),
+          autoPaused: false,
+        };
+      }
     }
   }
 }
 
 function persistQuizProgress() {
   state.quizProgress = state.quizProgress || {};
-  const allKeys = new Set([...Object.keys(ui.quizUserAnswers), ...Object.keys(ui.quizGraded)]);
+  const allKeys = new Set([
+    ...Object.keys(ui.quizUserAnswers),
+    ...Object.keys(ui.quizGraded),
+    ...Object.keys(ui.quizTimers),
+  ]);
   for (const k of allKeys) {
     const rawAns = ui.quizUserAnswers[k];
     let cleanAns = undefined;
@@ -140,13 +232,45 @@ function persistQuizProgress() {
       cleanAns = rest;
     }
     const graded = Boolean(ui.quizGraded[k]);
-    if (cleanAns || graded) {
-      state.quizProgress[k] = { answers: cleanAns || {}, graded };
+    const t = ui.quizTimers[k];
+    const timerMs = t ? t.elapsedMs + (t.runningSince ? Date.now() - t.runningSince : 0) : 0;
+    const hasAns = cleanAns && Object.keys(cleanAns).length > 0;
+    if (hasAns || graded || (!graded && timerMs > 0)) {
+      state.quizProgress[k] = {
+        answers: cleanAns || {},
+        graded,
+        ...(!graded && timerMs > 0 ? { timerMs, timerPaused: Boolean(t?.paused) } : {}),
+      };
     } else {
       delete state.quizProgress[k];
     }
   }
   saveState(state);
+}
+
+function flushActiveQuizProgress(freezeTimer = false) {
+  const article = getActiveArticle();
+  if (article && ui.activeTab === 'read' && ui.readSubMode === 'quiz') {
+    const curKey = `${article.id}:${ui.activeQuizType}`;
+    const transEl = $('trans-user-input');
+    if (ui.activeQuizType === 'translation' && transEl) {
+      ui.quizUserAnswers[curKey] = { ...(ui.quizUserAnswers[curKey] || {}), text: transEl.value };
+    }
+    const writeEl = $('writing-user-input');
+    if (ui.activeQuizType === 'writing' && writeEl) {
+      const chkEl = $('chk-ocr-autograde');
+      ui.quizUserAnswers[curKey] = {
+        ...(ui.quizUserAnswers[curKey] || {}),
+        essay: writeEl.value,
+        autoGrade: chkEl ? chkEl.checked : ui.quizUserAnswers[curKey]?.autoGrade !== false,
+      };
+    }
+  }
+  if (freezeTimer) {
+    freezeActiveQuizTimer();
+    stopListeningPlayback();
+  }
+  persistQuizProgress();
 }
 
 const $ = (id) => document.getElementById(id);
@@ -174,9 +298,48 @@ function escapeHtml(str) {
     .replace(/"/g, '&quot;');
 }
 
+function getCurrentScrollKey() {
+  if (ui.activeTab !== 'read') return `tab:${ui.activeTab}`;
+  const art = getActiveArticle();
+  if (!art) return 'tab:read:empty';
+  return ui.readSubMode === 'article'
+    ? `art:${art.id}`
+    : `quiz:${art.id}:${ui.activeQuizType}`;
+}
+
+function saveCurrentScrollPos() {
+  ui.scrollPositions[getCurrentScrollKey()] = window.scrollY || 0;
+}
+
+function restoreScrollPos(explicitY = null) {
+  const y = explicitY !== null ? explicitY : (ui.scrollPositions[getCurrentScrollKey()] || 0);
+  ui._ignoreScrollChromeUntil = Date.now() + 260;
+  window.scrollTo(0, y);
+  requestAnimationFrame(() => {
+    window.scrollTo(0, y);
+  });
+}
+
+function syncTopbarHeightVar() {
+  const bar = document.querySelector('.topbar');
+  if (bar && bar.offsetHeight) {
+    document.documentElement.style.setProperty('--topbar-h', `${bar.offsetHeight}px`);
+  }
+}
+
+function showFloatingChrome() {
+  document.body.classList.remove('chrome-hidden');
+}
+
 function switchTab(tabName) {
-  if (tabName !== 'read') stopQuizTimer();
+  if (ui.activeTab !== tabName) {
+    saveCurrentScrollPos();
+  }
+  if (tabName !== 'read' && ui.activeTab === 'read') {
+    pauseQuizTimerOnAway();
+  }
   ui.activeTab = tabName;
+  showFloatingChrome();
   document.querySelectorAll('.tab-panel').forEach((p) => {
     p.classList.toggle('active', p.id === `tab-${tabName}`);
   });
@@ -186,8 +349,13 @@ function switchTab(tabName) {
   $('btn-open-library').classList.toggle('hidden', tabName !== 'read');
   $('top-lib-count').textContent = state.articles.length ? `(${state.articles.length})` : '';
 
-  if (tabName === 'read') renderReadTab();
+  syncTopbarHeightVar();
+  if (tabName === 'read') {
+    resumeQuizTimerOnRead();
+    renderReadTab();
+  }
   if (tabName === 'me') renderSettings();
+  restoreScrollPos();
 }
 
 function applyTheme(dark) {
@@ -351,6 +519,7 @@ window.__handleAndroidBack = function () {
     'prompt-modal',
     'addq-modal',
     'gen-modal',
+    'cloud-modal',
     'library-modal',
   ]) {
     const m = $(modalId);
@@ -360,8 +529,7 @@ window.__handleAndroidBack = function () {
     }
   }
   if (ui.activeTab === 'read' && ui.readSubMode === 'quiz') {
-    ui.readSubMode = 'article';
-    renderReadTab();
+    switchReadSubMode('article', -1);
     return true;
   }
   if (ui.activeTab !== 'words') {
@@ -924,10 +1092,16 @@ function renderReadTab() {
   $('top-lib-count').textContent = state.articles.length ? `(${state.articles.length})` : '';
   const article = getActiveArticle();
   if (!article) {
+    ui._lastRenderedReadKey = '';
     $('read-empty').classList.remove('hidden');
     $('read-workspace').classList.add('hidden');
     return;
   }
+  const viewKey = `${article.id}:${ui.readSubMode}:${ui.readSubMode === 'quiz' ? ui.activeQuizType : ''}`;
+  const isSameView = ui.activeTab === 'read' && ui._lastRenderedReadKey === viewKey;
+  const keepY = isSameView ? (window.scrollY || 0) : null;
+  ui._lastRenderedReadKey = viewKey;
+
   $('read-empty').classList.add('hidden');
   $('read-workspace').classList.remove('hidden');
 
@@ -941,23 +1115,32 @@ function renderReadTab() {
   $('reader-tools').classList.toggle('hidden', !isArt);
 
   if (isArt) {
-    stopQuizTimer();
+    clearQuizTimerTicker();
+    if (ui.activeTimerKey && !ui.activeTimerKey.startsWith(`${article.id}:`)) {
+      freezeActiveQuizTimer();
+      ui.activeTimerKey = '';
+    }
     renderArticleBody(article);
   } else {
     renderQuiz(article);
+  }
+  if (keepY !== null) {
+    window.scrollTo(0, keepY);
   }
 }
 
 function renderArticleBody(article) {
   const winLabel = { '1d': '本日', '3d': '3天整合', '7d': '7天整合', '30d': '30天整合' };
-  $('art-window-badge').textContent = winLabel[article.window_mode] || article.window_mode;
+  const examProf = getExamProfile(article.exam_type || 'cet4');
+  const winPart = winLabel[article.window_mode] || article.window_mode || '精选';
+  $('art-window-badge').textContent = `${examProf.short}${article.is_past_paper ? '真题' : ''} · ${winPart}`;
   $('art-date-badge').textContent = article.date_range_label;
 
   const total = article.target_words.length;
   const used = article.used_words.length;
   const pct = total ? Math.round((used / total) * 100) : 0;
-  $('art-coverage-badge').textContent = `覆盖 ${used}/${total} (${pct}%)`;
-  $('coverage-summary-mini').textContent = `${used}/${total} (${pct}%)`;
+  $('art-coverage-badge').textContent = total ? `覆盖 ${used}/${total} (${pct}%)` : (article.topic || '真题精读');
+  $('coverage-summary-mini').textContent = total ? `${used}/${total} (${pct}%)` : '0 词';
 
   $('btn-tts-rate').textContent = `${Number(state.settings.ttsRate || 1.0).toFixed(1)}x`;
   $('btn-tts-article').textContent = (ui.isSpeakingArticle || ui.speakingParaIdx !== null) ? '⏹ 停止' : '🔊 朗读';
@@ -1115,7 +1298,7 @@ function renderArticleBody(article) {
         btn.textContent = '拆解中...';
         btn.disabled = true;
         try {
-          const res = await analyzeParagraphWithLLM(state.settings, article.paragraphs[idx]);
+          const res = await analyzeParagraphWithLLM(state.settings, article.paragraphs[idx], article.exam_type || 'cet4');
           ui.paraGrammar[pKey] = res.trim();
           renderReadTab();
         } catch (err) {
@@ -1150,6 +1333,8 @@ function renderArticleBody(article) {
     });
   });
 
+  const covDetails = $('coverage-chips')?.closest('.coverage-details');
+  if (covDetails) covDetails.classList.toggle('hidden', !article.target_words.length);
   const missedSet = new Set(article.missed_words.map((w) => w.toLowerCase()));
   $('coverage-chips').innerHTML = article.target_words
     .map((w) => {
@@ -1178,13 +1363,34 @@ function renderArticleBody(article) {
         </div>`
         )
         .join('')
-    : '<div class="meta-text">暂无同义替换笔记，点击下方「✨ AI 提取本文同义替换」即可汇总四级常考同义改写。</div>';
+    : `<div class="meta-text">暂无同义替换笔记，点击下方「✨ AI 提取本文同义替换」即可汇总${escapeHtml(examProf.short)}常考同义改写。</div>`;
   $('synonyms-status').classList.add('hidden');
+}
+
+function syncGeneratorExamPreset(examType) {
+  const prof = getExamProfile(examType);
+  const lenSel = $('gen-length');
+  if (lenSel) {
+    const target = String(prof.defaultWordCount >= 620 ? 650 : 500);
+    if (Array.from(lenSel.options).some((o) => o.value === target)) {
+      lenSel.value = target;
+    }
+  }
+  const defaults = new Set(prof.defaultTypes || ['careful_reading', 'banked_cloze']);
+  document.querySelectorAll('#gen-qtypes input[type="checkbox"]').forEach((c) => {
+    c.checked = defaults.has(c.value);
+  });
 }
 
 function openGenerateSheet(override = null) {
   ui.overrideWords = override;
   const modeSel = $('gen-batch-mode');
+  const examSel = $('gen-exam-type');
+  if (examSel) {
+    const preferredExam = override?.examType || state.settings.examTrack || 'cet4';
+    examSel.value = EXAM_PROFILES[preferredExam] ? preferredExam : 'cet4';
+    syncGeneratorExamPreset(examSel.value);
+  }
   let selCount = 0;
   let poolCount = 0;
 
@@ -1238,12 +1444,14 @@ function gatherGeneratorParams() {
   const qtypes = Array.from(
     document.querySelectorAll('#gen-qtypes input[type="checkbox"]:checked')
   ).map((c) => c.value);
+  const examType = $('gen-exam-type')?.value || state.settings.examTrack || 'cet4';
   if (ui.overrideWords && Array.isArray(ui.overrideWords.words)) {
     return {
       words: [...ui.overrideWords.words],
       allPoolWords: [...ui.overrideWords.words],
       windowMode: '1d',
       dateRangeLabel: ui.overrideWords.label || '专项词汇',
+      examType,
       difficulty: $('gen-difficulty').value,
       targetWordCount: Number($('gen-length').value || 500),
       topicPreference: $('gen-topic').value,
@@ -1256,6 +1464,7 @@ function gatherGeneratorParams() {
     allPoolWords: ctx.poolWords.map((w) => w.spelling),
     windowMode: ui.windowMode,
     dateRangeLabel: ctx.startDate === ctx.endDate ? ctx.endDate : `${ctx.startDate} ~ ${ctx.endDate}`,
+    examType,
     difficulty: $('gen-difficulty').value,
     targetWordCount: Number($('gen-length').value || 500),
     topicPreference: $('gen-topic').value,
@@ -1263,7 +1472,7 @@ function gatherGeneratorParams() {
   };
 }
 
-async function createArticleFromPayload(payload, { windowMode, dateRangeLabel, difficulty, targetWords, source = 'llm' }) {
+async function createArticleFromPayload(payload, { windowMode, dateRangeLabel, difficulty, examType = 'cet4', targetWords, source = 'llm' }) {
   if (!payload || !Array.isArray(payload.paragraphs) || !payload.paragraphs.length) {
     throw new Error('生成的数据缺少文章段落 (paragraphs)');
   }
@@ -1272,12 +1481,15 @@ async function createArticleFromPayload(payload, { windowMode, dateRangeLabel, d
     targetWords,
     payload.word_glosses || {}
   );
+  const prof = getExamProfile(examType);
   const article = {
     id: Date.now(),
     created_at: new Date().toISOString(),
     window_mode: windowMode,
     date_range_label: dateRangeLabel,
-    title: payload.title || 'Generated CET-4 Article',
+    exam_type: examType,
+    is_past_paper: false,
+    title: payload.title || `Generated ${prof.short} Article`,
     subtitle_cn: payload.subtitle_cn || '',
     topic: payload.topic || '',
     difficulty,
@@ -1295,6 +1507,7 @@ async function createArticleFromPayload(payload, { windowMode, dateRangeLabel, d
   recordDailyActivity(state, 'read');
   await saveState(state);
   ui.currentArticleId = article.id;
+  ui.activeQuizType = pickDefaultQuizTypeForArticle(article);
   return article;
 }
 
@@ -1327,6 +1540,7 @@ async function generateOneBatch(params, statusEl, batchLabel = '') {
     windowMode: params.windowMode,
     dateRangeLabel: batchLabel ? `${params.dateRangeLabel} · ${batchLabel.trim()}` : params.dateRangeLabel,
     difficulty: params.difficulty,
+    examType: params.examType || 'cet4',
     targetWords: params.words,
     source: 'llm',
   });
@@ -1479,7 +1693,88 @@ async function handleFillMissedWords() {
 }
 
 let quizTimerInterval = null;
-const TIMED_QTYPE_MINS = { careful_reading: 9, banked_cloze: 7, paragraph_matching: 8 };
+const TIMED_QTYPE_MINS = {
+  careful_reading: 9,
+  banked_cloze: 7,
+  cloze_mc: 15,
+  paragraph_matching: 8,
+  new_type: 10,
+  listening: 25,
+};
+
+function splitTextForListening(text) {
+  return String(text || '')
+    .split(/(?<=[.!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function stopListeningPlayback() {
+  ui.listeningPlayingCues = false;
+  ui.listeningCueIdx = -1;
+  stopSpeaking();
+  if (ui.listeningAudio) {
+    try {
+      ui.listeningAudio.pause();
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function playListeningCuesFrom(startIdx = 0) {
+  if (!Array.isArray(ui.listeningCues) || !ui.listeningCues.length) return;
+  if (ui.listeningAudio) {
+    try {
+      ui.listeningAudio.pause();
+    } catch {
+      // ignore
+    }
+  }
+  const idx = Math.max(0, startIdx);
+  if (idx >= ui.listeningCues.length) {
+    stopListeningPlayback();
+    updateListeningCueUI();
+    return;
+  }
+  ui.listeningPlayingCues = true;
+  ui.listeningCueIdx = idx;
+  updateListeningCueUI();
+  const cue = ui.listeningCues[idx];
+  speakText(
+    cue.text,
+    cue.accent || state.settings.ttsAccent || 'us',
+    () => {
+      if (!ui.listeningPlayingCues) return;
+      playListeningCuesFrom(idx + 1);
+    },
+    ui.listeningRate || 1.0
+  );
+}
+
+function updateListeningCueUI() {
+  const statusEl = $('listening-cue-status');
+  const playBtn = $('btn-listening-play');
+  const seekEl = $('listening-seek');
+  const timeEl = $('listening-time');
+  if (statusEl && ui.listeningCues.length && !ui.listeningAudioSrc) {
+    const cur = ui.listeningCues[ui.listeningCueIdx];
+    statusEl.textContent = cur
+      ? `${cur.label} (${ui.listeningCueIdx + 1}/${ui.listeningCues.length})`
+      : `准备就绪（共 ${ui.listeningCues.length} 段语音，点击播放）`;
+    if (playBtn) playBtn.textContent = ui.listeningPlayingCues ? '⏸' : '▶';
+    if (seekEl) {
+      seekEl.max = String(Math.max(1, ui.listeningCues.length - 1));
+      seekEl.value = String(Math.max(0, ui.listeningCueIdx));
+    }
+    if (timeEl) {
+      timeEl.textContent = `${Math.max(0, ui.listeningCueIdx + 1)}/${ui.listeningCues.length}`;
+    }
+  }
+  document.querySelectorAll('.listening-cue-line').forEach((el) => {
+    el.classList.toggle('is-active-cue', Number(el.dataset.cueIdx) === ui.listeningCueIdx);
+  });
+}
 
 function formatSecMMSS(sec) {
   const s = Math.max(0, Math.floor(sec || 0));
@@ -1504,11 +1799,37 @@ function freezeActiveQuizTimer() {
   }
 }
 
-function stopQuizTimer() {
-  freezeActiveQuizTimer();
+function clearQuizTimerTicker() {
   if (quizTimerInterval) {
     clearInterval(quizTimerInterval);
     quizTimerInterval = null;
+  }
+}
+
+function stopQuizTimer() {
+  freezeActiveQuizTimer();
+  clearQuizTimerTicker();
+}
+
+function pauseQuizTimerOnAway() {
+  const key = ui.activeTimerKey;
+  const t = key ? ui.quizTimers[key] : null;
+  if (t && !t.paused && t.runningSince) {
+    t.autoPaused = true;
+  }
+  flushActiveQuizProgress(true);
+  clearQuizTimerTicker();
+}
+
+function resumeQuizTimerOnRead() {
+  const article = getActiveArticle();
+  const key = ui.activeTimerKey;
+  const t = key ? ui.quizTimers[key] : null;
+  if (article && key && key.startsWith(`${article.id}:`) && t && t.autoPaused) {
+    t.autoPaused = false;
+    if (!t.paused && !t.runningSince) {
+      t.runningSince = Date.now();
+    }
   }
 }
 
@@ -1527,7 +1848,10 @@ function renderTimerBadgeText(el, stateKey, qtype) {
 }
 
 function syncQuizTimer(stateKey, qtype, graded, attemptObj = null) {
-  stopQuizTimer();
+  clearQuizTimerTicker();
+  if (ui.activeTimerKey && ui.activeTimerKey !== stateKey) {
+    freezeActiveQuizTimer();
+  }
   const badge = $('quiz-timer-badge');
   if (!badge) return;
   const suggestMin = TIMED_QTYPE_MINS[qtype];
@@ -1545,9 +1869,10 @@ function syncQuizTimer(stateKey, qtype, graded, attemptObj = null) {
     return;
   }
   if (!ui.quizTimers[stateKey]) {
-    ui.quizTimers[stateKey] = { elapsedMs: 0, runningSince: Date.now(), paused: false };
+    ui.quizTimers[stateKey] = { elapsedMs: 0, runningSince: Date.now(), paused: false, autoPaused: false };
   }
   const t = ui.quizTimers[stateKey];
+  t.autoPaused = false;
   if (!t.paused && !t.runningSince) {
     t.runningSince = Date.now();
   }
@@ -1556,7 +1881,7 @@ function syncQuizTimer(stateKey, qtype, graded, attemptObj = null) {
   const update = () => {
     const el = $('quiz-timer-badge');
     if (!el || $('subview-quiz').classList.contains('hidden')) {
-      stopQuizTimer();
+      clearQuizTimerTicker();
       return;
     }
     renderTimerBadgeText(el, stateKey, qtype);
@@ -1567,11 +1892,156 @@ function syncQuizTimer(stateKey, qtype, graded, attemptObj = null) {
   }
 }
 
-function openQuizPickerSheet({ title, hasValue, options, onSelect }) {
+function renderQuizArticleBar(article) {
+  const list = state.articles || [];
+  const idx = Math.max(0, list.findIndex((a) => a.id === article?.id));
+  const idxEl = $('quiz-article-idx');
+  const titleEl = $('quiz-article-title');
+  const prevBtn = $('btn-quiz-prev-art');
+  const nextBtn = $('btn-quiz-next-art');
+  if (idxEl) idxEl.textContent = list.length ? `${idx + 1}/${list.length}` : '0/0';
+  const sec = article?.paper_section || '';
+  const rawTitle = article?.title || article?.topic || '未命名文章';
+  const barText = sec
+    ? (rawTitle && rawTitle !== sec && !rawTitle.startsWith(sec) ? `${sec} · ${rawTitle}` : rawTitle)
+    : rawTitle;
+  if (titleEl) titleEl.textContent = barText;
+  if (prevBtn) prevBtn.disabled = idx <= 0;
+  if (nextBtn) nextBtn.disabled = idx < 0 || idx >= list.length - 1;
+}
+
+function triggerSlideAnim(box, dir) {
+  if (!box) return;
+  box.classList.remove('slide-next', 'slide-prev');
+  void box.offsetWidth;
+  box.classList.add(dir > 0 ? 'slide-next' : 'slide-prev');
+}
+
+function triggerQuizSlideAnim(dir) {
+  triggerSlideAnim($('quiz-content'), dir);
+}
+
+function switchReadSubMode(targetMode, slideDir = 0) {
+  saveCurrentScrollPos();
+  flushActiveQuizProgress(false);
+  ui.readSubMode = targetMode;
+  showFloatingChrome();
+  renderReadTab();
+  if (slideDir !== 0) {
+    triggerSlideAnim(targetMode === 'article' ? $('subview-article') : $('quiz-content'), slideDir);
+  }
+  restoreScrollPos();
+}
+
+function navigateQuizArticle(delta, targetQuizType = null, targetSubMode = null) {
+  const list = state.articles || [];
+  if (list.length <= 1) {
+    showToast('当前只有 1 篇文章');
+    return false;
+  }
+  const cur = getActiveArticle();
+  const curIdx = Math.max(0, list.findIndex((a) => a.id === cur?.id));
+  const nextIdx = curIdx + delta;
+  if (nextIdx < 0 || nextIdx >= list.length) {
+    showToast(delta > 0 ? '已经是最后一篇文章了' : '已经是第一篇文章了');
+    return false;
+  }
+  saveCurrentScrollPos();
+  flushActiveQuizProgress(true);
+  const nextArt = list[nextIdx];
+  ui.currentArticleId = nextArt.id;
+  if (targetQuizType) {
+    ui.activeQuizType = targetQuizType;
+  } else {
+    const order = getQuizTypeOrderForArticle(nextArt);
+    if (!order.includes(ui.activeQuizType) || !nextArt.questions?.[ui.activeQuizType]) {
+      ui.activeQuizType = pickDefaultQuizTypeForArticle(nextArt);
+    }
+  }
+  if (targetSubMode) ui.readSubMode = targetSubMode;
+  showFloatingChrome();
+  renderReadTab();
+  triggerSlideAnim(ui.readSubMode === 'article' ? $('subview-article') : $('quiz-content'), delta);
+  restoreScrollPos();
+  const label = ui.readSubMode === 'article' ? '精读文章' : (QUIZ_TYPE_LABELS[ui.activeQuizType] || '');
+  showToast(`第 ${nextIdx + 1}/${list.length} 篇 · ${label}`, 1800);
+  return true;
+}
+
+function navigateQuizStep(delta) {
+  const article = getActiveArticle();
+  const order = getQuizTypeOrderForArticle(article);
+  const curIdx = order.indexOf(ui.activeQuizType);
+  const nextIdx = (curIdx === -1 ? 0 : curIdx) + delta;
+  if (nextIdx >= 0 && nextIdx < order.length) {
+    saveCurrentScrollPos();
+    flushActiveQuizProgress(true);
+    ui.activeQuizType = order[nextIdx];
+    showFloatingChrome();
+    renderReadTab();
+    triggerQuizSlideAnim(delta);
+    restoreScrollPos();
+    return true;
+  }
+  if (delta < 0) {
+    switchReadSubMode('article', -1);
+    return true;
+  }
+  const list = state.articles || [];
+  const curArtIdx = Math.max(0, list.findIndex((a) => a.id === article?.id));
+  const nextArt = list[curArtIdx + 1];
+  const nextOrder = getQuizTypeOrderForArticle(nextArt);
+  return navigateQuizArticle(1, nextOrder[0] || 'careful_reading');
+}
+
+function bindHorizontalSwipe(el, onSwipe) {
+  if (!el) return;
+  let startX = 0;
+  let startY = 0;
+  let startTime = 0;
+  let ignore = false;
+  el.addEventListener(
+    'touchstart',
+    (e) => {
+      if (e.touches.length !== 1 || document.querySelector('.modal-backdrop:not(.hidden)')) {
+        ignore = true;
+        return;
+      }
+      const tag = e.target?.tagName;
+      if (tag === 'TEXTAREA' || tag === 'INPUT' || tag === 'SELECT' || e.target?.isContentEditable) {
+        ignore = true;
+        return;
+      }
+      ignore = false;
+      startX = e.touches[0].clientX;
+      startY = e.touches[0].clientY;
+      startTime = Date.now();
+    },
+    { passive: true }
+  );
+  el.addEventListener(
+    'touchend',
+    (e) => {
+      if (ignore || e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - startX;
+      const dy = e.changedTouches[0].clientY - startY;
+      const dt = Date.now() - startTime;
+      if (dt < 850 && Math.abs(dx) >= 56 && Math.abs(dx) > Math.abs(dy) * 1.6) {
+        showFloatingChrome();
+        onSwipe(dx < 0 ? 1 : -1);
+      }
+    },
+    { passive: true }
+  );
+}
+
+function openQuizPickerSheet({ title, hasValue, options, singleCol = false, onSelect }) {
   $('quiz-picker-title').textContent = title || '选择答案';
   $('btn-quiz-picker-clear').classList.toggle('hidden', !hasValue);
   openQuizPickerSheet._onSelect = onSelect;
   const body = $('quiz-picker-body');
+  const autoSingle = singleCol || (options || []).some((o) => String(o.label || '').length > 36);
+  body.classList.toggle('is-single-col', Boolean(autoSingle));
   body.innerHTML = (options || [])
     .map(
       (opt) => `
@@ -1590,23 +2060,52 @@ function openQuizPickerSheet({ title, hasValue, options, onSelect }) {
   $('quiz-picker-modal').classList.remove('hidden');
 }
 
-function renderQuiz(article) {
-  document.querySelectorAll('#quiz-type-tabs .seg-btn').forEach((b) => {
-    b.classList.toggle('active', b.dataset.qtype === ui.activeQuizType);
+function renderQuizTypeTabs(article) {
+  const tabsEl = $('quiz-type-tabs');
+  if (!tabsEl) return;
+  const order = getQuizTypeOrderForArticle(article);
+  if (!order.includes(ui.activeQuizType)) {
+    ui.activeQuizType = order[0] || 'careful_reading';
+  }
+  tabsEl.className = `segmented ${order.length <= 5 ? `seg-${order.length}` : 'seg-scroll'}`;
+  tabsEl.innerHTML = order
+    .map((qt) => {
+      const hasQ = Boolean(article?.questions?.[qt]);
+      const label = QUIZ_TYPE_LABELS[qt] || qt;
+      return `<button type="button" class="seg-btn ${qt === ui.activeQuizType ? 'active' : ''}" data-qtype="${qt}">${escapeHtml(label)}${hasQ ? '' : '·'}</button>`;
+    })
+    .join('');
+  tabsEl.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      saveCurrentScrollPos();
+      flushActiveQuizProgress(true);
+      ui.activeQuizType = btn.dataset.qtype;
+      renderReadTab();
+      restoreScrollPos();
+    });
   });
+}
+
+function renderQuiz(article) {
+  renderQuizArticleBar(article);
+  renderQuizTypeTabs(article);
 
   const container = $('quiz-content');
+  const examProf = getExamProfile(article.exam_type || 'cet4');
   let qData = article.questions?.[ui.activeQuizType];
   if (!qData && ui.activeQuizType === 'writing') {
     qData = {
       title: `Writing Practice: ${article.topic || article.title}`,
-      prompt_cn: `结合文章《${article.title}》的主题，写一篇约 100-140 词的四级短文，尽量用上下列核心词：`,
+      prompt_cn: `结合文章《${article.title}》的主题，写一篇符合${examProf.short}要求的英文作文，尽量用上下列核心词：`,
       target_words: (article.target_words || []).slice(0, 6),
     };
   }
   if (!qData) {
-    stopQuizTimer();
+    clearQuizTimerTicker();
+    freezeActiveQuizTimer();
+    ui.activeTimerKey = '';
     $('quiz-timer-badge')?.classList.add('hidden');
+    $('btn-quiz-wrong-only')?.classList.add('hidden');
     container.innerHTML = `
       <div class="empty-hint">
         <p>本文尚未生成该题型</p>
@@ -1619,6 +2118,7 @@ function renderQuiz(article) {
   const stateKey = `${article.id}:${ui.activeQuizType}`;
   const ans = ui.quizUserAnswers[stateKey] || {};
   const graded = Boolean(ui.quizGraded[stateKey]);
+  const wrongOnly = isQuizWrongOnly(stateKey);
   const attemptObj = state.attempts?.[article.id]?.[ui.activeQuizType] || null;
   const historyList = state.attemptsHistory?.[stateKey] || [];
   const bestScore = historyList.length ? Math.max(...historyList.map((h) => h.score || 0)) : null;
@@ -1630,11 +2130,11 @@ function renderQuiz(article) {
 
   const wrongOnlyBtn = $('btn-quiz-wrong-only');
   const canFilterWrong =
-    graded && ['careful_reading', 'banked_cloze', 'paragraph_matching'].includes(ui.activeQuizType);
+    graded && ['careful_reading', 'banked_cloze', 'cloze_mc', 'paragraph_matching', 'new_type', 'listening'].includes(ui.activeQuizType);
   if (wrongOnlyBtn) {
     wrongOnlyBtn.classList.toggle('hidden', !canFilterWrong);
-    wrongOnlyBtn.classList.toggle('active-pill', canFilterWrong && ui.quizWrongOnly);
-    wrongOnlyBtn.textContent = ui.quizWrongOnly ? '看全部题' : '仅看错题';
+    wrongOnlyBtn.classList.toggle('active-pill', canFilterWrong && wrongOnly);
+    wrongOnlyBtn.textContent = wrongOnly ? '看全部题' : '仅看错题';
   }
 
   if (ui.activeQuizType === 'careful_reading') {
@@ -1646,7 +2146,7 @@ function renderQuiz(article) {
         const picked = ans[qid] || '';
         const isRight = picked === q.answer;
         if (graded && isRight) score += 1;
-        if (graded && ui.quizWrongOnly && isRight) return '';
+        if (graded && wrongOnly && isRight) return '';
 
         const optsHtml = Object.entries(q.options || {})
           .map(([letter, text]) => {
@@ -1673,7 +2173,7 @@ function renderQuiz(article) {
     const durText = graded && attemptObj?.durationSec ? ` · 用时 ${formatSecMMSS(attemptObj.durationSec)}` : '';
     container.innerHTML = `
       ${graded ? `<div class="status-note success" style="margin-bottom:8px;">得分：${score} / ${qs.length}${durText}${histSummary}</div>` : ''}
-      ${graded && ui.quizWrongOnly && !html ? '<div class="empty-hint">🎉 本大题全部答对，没有错题！</div>' : html}
+      ${graded && wrongOnly && !html ? '<div class="empty-hint">🎉 本大题全部答对，没有错题！</div>' : html}
       <button id="btn-submit-quiz" class="primary-btn full-btn" style="margin-top:12px;">${graded ? '重新作答' : '提交批改'}</button>`;
 
     if (!graded) {
@@ -1689,7 +2189,7 @@ function renderQuiz(article) {
       if (graded) {
         ui.quizGraded[stateKey] = false;
         ui.quizUserAnswers[stateKey] = {};
-        ui.quizWrongOnly = false;
+        setQuizWrongOnly(stateKey, false);
         persistQuizProgress();
       } else {
         ui.quizGraded[stateKey] = true;
@@ -1753,7 +2253,7 @@ function renderQuiz(article) {
 
     const explainHtml = graded
       ? keys
-          .filter((num) => !(ui.quizWrongOnly && ans[num] === answersMap[num]))
+          .filter((num) => !(wrongOnly && ans[num] === answersMap[num]))
           .map(
             (num) =>
               `<div class="q-explain"><strong>${num}. [${answersMap[num]} ${escapeHtml(bankMap.get(answersMap[num])?.word || '')}]</strong> ${escapeHtml(explainsMap[num] || '')}</div>`
@@ -1803,7 +2303,7 @@ function renderQuiz(article) {
       if (graded) {
         ui.quizGraded[stateKey] = false;
         ui.quizUserAnswers[stateKey] = {};
-        ui.quizWrongOnly = false;
+        setQuizWrongOnly(stateKey, false);
         persistQuizProgress();
       } else {
         ui.quizGraded[stateKey] = true;
@@ -1835,18 +2335,20 @@ function renderQuiz(article) {
     const stmtsHtml = stmts
       .map((st, idx) => {
         const sid = String(st.id || idx + 1);
+        const rightAns = String(st.answer || '').trim().toUpperCase();
         const picked = ans[sid] || '';
-        const isRight = picked === st.answer;
+        const isRight = picked === rightAns;
         if (graded && isRight) score += 1;
-        if (graded && ui.quizWrongOnly && isRight) return '';
+        if (graded && wrongOnly && isRight) return '';
+        const stmtText = st.statement || st.text || '';
         return `
           <div class="q-item">
-            <div class="q-stem">${idx + 1}. ${escapeHtml(st.statement)}</div>
+            <div class="q-stem">${sid}. ${escapeHtml(stmtText)}</div>
             <div class="row-gap">
               <button type="button" data-sid="${sid}" class="clean-input match-pick-btn ${picked ? 'picked' : ''}" ${graded ? 'disabled' : ''}>${picked ? `已选 [${picked}]` : '选择段落 ▾'}</button>
-              ${graded ? (isRight ? '<span class="pill pill-green">✓</span>' : `<span class="pill pill-red">答案 [${st.answer}]</span>`) : ''}
+              ${graded ? (isRight ? '<span class="pill pill-green">✓</span>' : `<span class="pill pill-red">答案 [${rightAns}]</span>`) : ''}
             </div>
-            ${graded ? `<div class="q-explain">${escapeHtml(st.explanation || '')}</div>` : ''}
+            ${graded && st.explanation ? `<div class="q-explain">${escapeHtml(st.explanation)}</div>` : ''}
           </div>`;
       })
       .join('');
@@ -1860,7 +2362,7 @@ function renderQuiz(article) {
         <div class="matching-ref-body ${ui.matchingRefExpanded ? '' : 'hidden'}">${refParasHtml}</div>
       </div>
       ${graded ? `<div class="status-note success" style="margin-bottom:8px;">得分：${score} / ${stmts.length}${graded && attemptObj?.durationSec ? ` · 用时 ${formatSecMMSS(attemptObj.durationSec)}` : ''}${histSummary}</div>` : ''}
-      ${graded && ui.quizWrongOnly && !stmtsHtml ? '<div class="empty-hint">🎉 段落匹配全部答对！</div>' : stmtsHtml}
+      ${graded && wrongOnly && !stmtsHtml ? '<div class="empty-hint">🎉 段落匹配全部答对！</div>' : stmtsHtml}
       <button id="btn-submit-match" class="primary-btn full-btn" style="margin-top:12px;">${graded ? '重新作答' : '提交匹配'}</button>`;
 
     $('btn-toggle-match-ref').addEventListener('click', () => {
@@ -1898,7 +2400,7 @@ function renderQuiz(article) {
       if (graded) {
         ui.quizGraded[stateKey] = false;
         ui.quizUserAnswers[stateKey] = {};
-        ui.quizWrongOnly = false;
+        setQuizWrongOnly(stateKey, false);
         persistQuizProgress();
       } else {
         ui.quizGraded[stateKey] = true;
@@ -1907,30 +2409,621 @@ function renderQuiz(article) {
       }
       renderReadTab();
     });
+  } else if (ui.activeQuizType === 'cloze_mc') {
+    const qs = qData.questions || [];
+    const qMap = new Map(qs.map((q, idx) => [String(q.id || idx + 1), q]));
+    let score = 0;
+    if (graded) {
+      for (const q of qs) {
+        const qid = String(q.id);
+        if (ans[qid] === q.answer) score += 1;
+      }
+    }
+
+    const openBlankPicker = (qid) => {
+      const q = qMap.get(String(qid));
+      if (!q || graded) return;
+      const curPicked = ans[qid] || '';
+      openQuizPickerSheet({
+        title: `完形填空 第 (${qid}) 空`,
+        hasValue: Boolean(curPicked),
+        options: Object.entries(q.options || {}).map(([letter, text]) => ({
+          value: letter,
+          label: `${letter}. ${text}`,
+          sub: curPicked === letter ? '当前已选' : '',
+          picked: curPicked === letter,
+          usedElsewhere: false,
+        })),
+        onSelect: (val) => {
+          const nextAns = { ...ans };
+          if (val) nextAns[qid] = val;
+          else delete nextAns[qid];
+          ui.quizUserAnswers[stateKey] = nextAns;
+          persistQuizProgress();
+          renderReadTab();
+        },
+      });
+    };
+
+    const passageHtml = escapeHtml(qData.passage || '').replace(/___(\d+)___/g, (_, num) => {
+      const q = qMap.get(String(num));
+      const pickedLetter = ans[num] || '';
+      const pickedWord = pickedLetter && q?.options?.[pickedLetter] ? q.options[pickedLetter] : '';
+      let cls = 'cloze-inline-select';
+      if (graded) cls += pickedLetter === q?.answer ? ' correct' : ' wrong';
+      else if (pickedLetter) cls += ' filled';
+      const label = pickedWord ? `(${num}) ${pickedWord}` : `(${num}) 选词 ▾`;
+      const hint = graded && q && pickedLetter !== q.answer
+        ? `<span class="pill pill-red" style="margin-left:3px;">${q.answer}.${escapeHtml(q.options?.[q.answer] || '')}</span>`
+        : '';
+      return `<button type="button" class="${cls}" data-cloze-mc="${num}" ${graded ? 'disabled' : ''}>${escapeHtml(label)}</button>${hint}`;
+    });
+
+    const pillsHtml = qs
+      .map((q, idx) => {
+        const qid = String(q.id || idx + 1);
+        const picked = ans[qid] || '';
+        const word = picked ? q.options?.[picked] || picked : '未选';
+        const isRight = picked === q.answer;
+        let cls = 'cloze-mc-pill';
+        if (graded) cls += isRight ? ' is-correct' : ' is-wrong';
+        else if (picked) cls += ' is-picked';
+        return `<button type="button" class="${cls}" data-cloze-mc="${qid}" ${graded ? 'disabled' : ''}><span><strong>${qid}.</strong> ${escapeHtml(word)}</span><span>${picked || '▾'}</span></button>`;
+      })
+      .join('');
+
+    const explainHtml = graded
+      ? qs
+          .filter((q) => !(wrongOnly && ans[String(q.id)] === q.answer))
+          .map(
+            (q) =>
+              `<div class="q-explain"><strong>${q.id}. [${q.answer} ${escapeHtml(q.options?.[q.answer] || '')}]</strong> ${escapeHtml(q.explanation || '')}</div>`
+          )
+          .join('')
+      : '';
+
+    const durText = graded && attemptObj?.durationSec ? ` · 用时 ${formatSecMMSS(attemptObj.durationSec)}` : '';
+    container.innerHTML = `
+      ${graded ? `<div class="status-note success" style="margin-bottom:8px;">得分：${score} / ${qs.length}${durText}${histSummary}</div>` : ''}
+      ${qData.passage ? `<div class="cloze-passage">${passageHtml}</div>` : ''}
+      <div class="cloze-mc-grid">${pillsHtml}</div>
+      ${explainHtml}
+      <button id="btn-submit-cloze-mc" class="primary-btn full-btn" style="margin-top:12px;">${graded ? '重新作答' : '提交核对'}</button>`;
+
+    if (!graded) {
+      container.querySelectorAll('[data-cloze-mc]').forEach((btn) => {
+        btn.addEventListener('click', () => openBlankPicker(btn.dataset.clozeMc));
+      });
+    }
+    $('btn-submit-cloze-mc').addEventListener('click', async () => {
+      if (graded) {
+        ui.quizGraded[stateKey] = false;
+        ui.quizUserAnswers[stateKey] = {};
+        setQuizWrongOnly(stateKey, false);
+        persistQuizProgress();
+      } else {
+        ui.quizGraded[stateKey] = true;
+        state.wrongWords = state.wrongWords || {};
+        for (const q of qs) {
+          const qid = String(q.id);
+          const rightOptWord = String(q.options?.[q.answer] || '').toLowerCase();
+          if (/^[a-z-]{3,}$/.test(rightOptWord)) {
+            if (ans[qid] !== q.answer) state.wrongWords[rightOptWord] = (state.wrongWords[rightOptWord] || 0) + 1;
+            else if (state.wrongWords[rightOptWord]) {
+              state.wrongWords[rightOptWord] -= 1;
+              if (state.wrongWords[rightOptWord] <= 0) delete state.wrongWords[rightOptWord];
+            }
+          }
+        }
+        await saveAttempt(article.id, 'cloze_mc', score, qs.length);
+        persistQuizProgress();
+      }
+      renderReadTab();
+    });
+  } else if (ui.activeQuizType === 'new_type') {
+    const rawOpts = qData.options;
+    const opts = Array.isArray(rawOpts)
+      ? rawOpts.map((o) => ({ letter: String(o.letter || '').trim(), text: String(o.text || '') }))
+      : Object.entries(rawOpts || {}).map(([letter, text]) => ({ letter: String(letter).trim(), text: String(text || '') }));
+    const items = Array.isArray(qData.items) ? qData.items : [];
+    const optMap = new Map(opts.map((o) => [o.letter, o.text]));
+    const itemMap = new Map(items.map((it, idx) => [String(it.id || idx + 1), it]));
+    const usedLetters = new Set(Object.values(ans).filter(Boolean));
+    let score = 0;
+    if (graded) {
+      items.forEach((it, idx) => {
+        const iid = String(it.id || idx + 1);
+        if (ans[iid] === it.answer) score += 1;
+      });
+    }
+
+    const optsHtml = opts
+      .map((o) => `<div class="newtype-opt-card"><strong>${escapeHtml(o.letter)}.</strong> ${escapeHtml(o.text)}</div>`)
+      .join('');
+
+    const rawNtPassage =
+      qData.passage ||
+      ((article.paragraphs || []).some((p) => /\{\{\d+\}\}|___\d+___/.test(p))
+        ? article.paragraphs.join('\n\n')
+        : '');
+
+    const passageHtml = rawNtPassage
+      ? `<div class="cloze-passage" style="margin-bottom:10px;">${escapeHtml(rawNtPassage).replace(/(?:\{\{(\d+)\}\}|___(\d+)___)/g, (_, n1, n2) => {
+          const num = n1 || n2;
+          const it = itemMap.get(String(num));
+          const picked = ans[num] || '';
+          const isRight = it && picked === it.answer;
+          let cls = 'cloze-inline-select';
+          if (graded) cls += isRight ? ' correct' : ' wrong';
+          else if (picked) cls += ' filled';
+          const preview = picked ? `[${picked}] ${(optMap.get(picked) || '').slice(0, 14)}${(optMap.get(picked) || '').length > 14 ? '…' : ''}` : `(${num}) 选配 ▾`;
+          const hint = graded && it && !isRight ? `<span class="pill pill-red" style="margin-left:3px;">答案 ${escapeHtml(it.answer)}</span>` : '';
+          return `<button type="button" class="${cls}" data-ntid="${num}" ${graded ? 'disabled' : ''}>${escapeHtml(preview)}</button>${hint}`;
+        })}</div>`
+      : '';
+
+    const itemsHtml = items
+      .map((it, idx) => {
+        const iid = String(it.id || idx + 1);
+        const picked = ans[iid] || '';
+        const isRight = picked === it.answer;
+        if (graded && wrongOnly && isRight) return '';
+        const itemLabel = it.prompt || it.stem || `第 ${iid} 空`;
+        return `
+          <div class="q-item">
+            <div class="q-stem">${iid}. ${escapeHtml(itemLabel)}</div>
+            <div class="row-gap">
+              <button type="button" data-ntid="${iid}" class="clean-input match-pick-btn ${picked ? 'picked' : ''}" ${graded ? 'disabled' : ''}>${picked ? `已选 [${picked}] ${escapeHtml((optMap.get(picked) || '').slice(0, 26))}` : '选择匹配项 ▾'}</button>
+              ${graded ? (isRight ? '<span class="pill pill-green">✓</span>' : `<span class="pill pill-red">答案 [${it.answer}]</span>`) : ''}
+            </div>
+            ${graded && it.explanation ? `<div class="q-explain">${escapeHtml(it.explanation)}</div>` : ''}
+          </div>`;
+      })
+      .join('');
+
+    const durText = graded && attemptObj?.durationSec ? ` · 用时 ${formatSecMMSS(attemptObj.durationSec)}` : '';
+    container.innerHTML = `
+      ${qData.instructions ? `<p class="meta-text" style="margin:0 0 8px;">${escapeHtml(qData.instructions)}</p>` : ''}
+      ${passageHtml}
+      <div class="matching-ref-box">
+        <div class="block-head" style="margin-bottom:4px;">
+          <span style="font-size:13px;font-weight:600;">备选段落/小标题 (${opts.length} 项)</span>
+          <button id="btn-toggle-nt-opts" class="link-btn" type="button">${ui.matchingRefExpanded ? '收起' : '展开'}</button>
+        </div>
+        <div class="${ui.matchingRefExpanded ? '' : 'hidden'}">${optsHtml}</div>
+      </div>
+      ${graded ? `<div class="status-note success" style="margin-bottom:8px;">得分：${score} / ${items.length}${durText}${histSummary}</div>` : ''}
+      ${graded && wrongOnly && !itemsHtml ? '<div class="empty-hint">🎉 新题型全部答对！</div>' : itemsHtml}
+      <button id="btn-submit-newtype" class="primary-btn full-btn" style="margin-top:12px;">${graded ? '重新作答' : '提交核对'}</button>`;
+
+    $('btn-toggle-nt-opts').addEventListener('click', () => {
+      ui.matchingRefExpanded = !ui.matchingRefExpanded;
+      renderReadTab();
+    });
+    if (!graded) {
+      container.querySelectorAll('button[data-ntid]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const iid = btn.dataset.ntid;
+          const curPicked = ans[iid] || '';
+          openQuizPickerSheet({
+            title: `新题型 第 ${iid} 题`,
+            hasValue: Boolean(curPicked),
+            singleCol: true,
+            options: opts.map((o) => {
+              const usedElsewhere = usedLetters.has(o.letter) && curPicked !== o.letter;
+              const clipped = o.text.length > 140 ? `${o.text.slice(0, 140)}...` : o.text;
+              return {
+                value: o.letter,
+                label: `[${o.letter}] ${clipped}`,
+                sub: usedElsewhere ? '他题已选' : curPicked === o.letter ? '当前已选' : '',
+                picked: curPicked === o.letter,
+                usedElsewhere,
+              };
+            }),
+            onSelect: (val) => {
+              const nextAns = { ...ans };
+              if (val) nextAns[iid] = val;
+              else delete nextAns[iid];
+              ui.quizUserAnswers[stateKey] = nextAns;
+              persistQuizProgress();
+              renderReadTab();
+            },
+          });
+        });
+      });
+    }
+    $('btn-submit-newtype').addEventListener('click', async () => {
+      if (graded) {
+        ui.quizGraded[stateKey] = false;
+        ui.quizUserAnswers[stateKey] = {};
+        setQuizWrongOnly(stateKey, false);
+        persistQuizProgress();
+      } else {
+        ui.quizGraded[stateKey] = true;
+        await saveAttempt(article.id, 'new_type', score, items.length);
+        persistQuizProgress();
+      }
+      renderReadTab();
+    });
+  } else if (ui.activeQuizType === 'listening') {
+    const rawSections = Array.isArray(qData.sections) && qData.sections.length
+      ? qData.sections
+      : Array.isArray(qData.questions) && qData.questions.length
+      ? [{
+          title: qData.title || article.paper_section || '听力理解',
+          audio_url: qData.audio_url || '',
+          dialogue: qData.dialogue || null,
+          script: qData.script || qData.transcript || '',
+          script_cn: qData.script_cn || '',
+          questions: qData.questions,
+        }]
+      : [];
+    const sections = rawSections;
+    const topAudioUrl = qData.audio_url || '';
+    const allQuestions = [];
+    const cues = [];
+
+    sections.forEach((sec, sIdx) => {
+      const secTitle = sec.title || `Section ${sIdx + 1}`;
+      const secScript = sec.script || sec.transcript || '';
+      if (Array.isArray(sec.dialogue) && sec.dialogue.length) {
+        sec.dialogue.forEach((line, lIdx) => {
+          const sp = String(line.speaker || '').toUpperCase();
+          cues.push({
+            secIdx: sIdx,
+            label: `${secTitle}${sp ? ` · ${sp}` : ''}`,
+            text: line.text || line.en || '',
+            accent: sp === 'M' || lIdx % 2 === 1 ? 'uk' : 'us',
+          });
+        });
+      } else if (secScript) {
+        splitTextForListening(secScript).forEach((sent) => {
+          cues.push({ secIdx: sIdx, label: secTitle, text: sent, accent: state.settings.ttsAccent || 'us' });
+        });
+      }
+      (sec.questions || []).forEach((q) => {
+        allQuestions.push({ secIdx: sIdx, q });
+        if (q.question_audio_prompt) {
+          cues.push({ secIdx: sIdx, label: `Question ${q.id}`, text: q.question_audio_prompt, accent: 'us' });
+        }
+      });
+    });
+
+    ui.listeningCues = cues;
+    const defaultAudioSrc = topAudioUrl || sections.find((s) => s.audio_url)?.audio_url || '';
+    if (defaultAudioSrc && ui.listeningAudioSrc !== defaultAudioSrc) {
+      ui.listeningAudioSrc = defaultAudioSrc;
+    } else if (!defaultAudioSrc) {
+      ui.listeningAudioSrc = '';
+    }
+
+    let score = 0;
+    const scriptVisible = graded || ui.listeningShowScript;
+    const sectionsHtml = sections
+      .map((sec, sIdx) => {
+        const qsHtml = (sec.questions || [])
+          .map((q, qIdx) => {
+            const qid = String(q.id || `${sIdx}_${qIdx + 1}`);
+            const picked = ans[qid] || '';
+            const isRight = picked === q.answer;
+            if (graded && isRight) score += 1;
+            if (graded && wrongOnly && isRight) return '';
+
+            const optsHtml = Object.entries(q.options || {})
+              .map(([letter, text]) => {
+                let cls = '';
+                if (graded) {
+                  if (letter === q.answer) cls = 'correct';
+                  else if (letter === picked && letter !== q.answer) cls = 'wrong';
+                } else if (letter === picked) {
+                  cls = 'selected';
+                }
+                return `<div class="q-opt ${cls}" data-qid="${qid}" data-letter="${letter}"><strong>${letter}.</strong><span>${escapeHtml(text)}</span></div>`;
+              })
+              .join('');
+
+            const stemLine = q.stem
+              ? `${q.id || qIdx + 1}. ${escapeHtml(q.stem)}`
+              : `Question ${q.id || qIdx + 1}`;
+            return `
+              <div class="q-item">
+                <div class="block-head" style="margin-bottom:6px;">
+                  <div class="q-stem" style="margin-bottom:0;">${stemLine}</div>
+                  ${
+                    q.question_audio_prompt
+                      ? `<button type="button" class="para-mini-btn" data-speak-q="${escapeHtml(q.question_audio_prompt)}">🔊 听题干</button>`
+                      : ''
+                  }
+                </div>
+                <div class="q-options">${optsHtml}</div>
+                ${graded ? `<div class="q-explain"><strong>答案 ${q.answer}</strong> · ${escapeHtml(q.explanation || '')}</div>` : ''}
+              </div>`;
+          })
+          .join('');
+
+        if (graded && wrongOnly && !qsHtml) return '';
+
+        const hasSectionAudio = Boolean(sec.audio_url || (topAudioUrl && Number.isFinite(Number(sec.start_sec))));
+        let transcriptHtml = '';
+        if (scriptVisible) {
+          const secScript = sec.script || sec.transcript || '';
+          if (Array.isArray(sec.dialogue) && sec.dialogue.length) {
+            transcriptHtml = `<div class="listening-script-box">${sec.dialogue
+              .map((line) => {
+                const sp = line.speaker ? `<strong>${escapeHtml(line.speaker)}:</strong> ` : '';
+                return `<div style="margin-bottom:5px;">
+                  <div>${sp}${renderInteractiveParagraph(line.text || line.en || '', article.target_words)}</div>
+                  ${line.cn ? `<div class="meta-text">${escapeHtml(line.cn)}</div>` : ''}
+                </div>`;
+              })
+              .join('')}</div>`;
+          } else if (secScript) {
+            transcriptHtml = `<div class="listening-script-box">
+              <div>${renderInteractiveParagraph(secScript, article.target_words)}</div>
+              ${sec.script_cn ? `<div class="meta-text" style="margin-top:6px;">${escapeHtml(sec.script_cn)}</div>` : ''}
+            </div>`;
+          }
+        }
+
+        const firstCueIdx = cues.findIndex((c) => c.secIdx === sIdx);
+        return `
+          <div class="listening-sec-box">
+            <div class="block-head" style="margin-bottom:8px;">
+              <strong style="font-size:14px;">${escapeHtml(sec.title || `Section ${sIdx + 1}`)}</strong>
+              ${
+                hasSectionAudio
+                  ? `<button type="button" class="icon-pill" data-sec-play="${sIdx}">🎧 播放本段</button>`
+                  : firstCueIdx >= 0
+                  ? `<button type="button" class="icon-pill" data-cue-play="${firstCueIdx}">🔊 朗读本段</button>`
+                  : ''
+              }
+            </div>
+            ${transcriptHtml}
+            ${qsHtml}
+          </div>`;
+      })
+      .join('');
+
+    const hasRemoteAudio = Boolean(ui.listeningAudioSrc);
+    const isPlayingRemote = Boolean(hasRemoteAudio && ui.listeningAudio && !ui.listeningAudio.paused);
+    const durText = graded && attemptObj?.durationSec ? ` · 用时 ${formatSecMMSS(attemptObj.durationSec)}` : '';
+    container.innerHTML = `
+      <div class="listening-player-card">
+        <div class="listening-ctrl-row">
+          <button id="btn-listening-play" class="listening-play-btn" type="button">${isPlayingRemote || ui.listeningPlayingCues ? '⏸' : '▶'}</button>
+          <input id="listening-seek" class="listening-seek" type="range" min="0" max="100" value="0" />
+          <span id="listening-time" class="meta-text" style="min-width:68px;text-align:right;">${hasRemoteAudio ? '00:00' : `0/${cues.length}`}</span>
+        </div>
+        <div class="row-gap" style="margin-top:7px;justify-content:space-between;flex-wrap:wrap;">
+          <span id="listening-cue-status" class="meta-text" style="flex:1;min-width:120px;">${
+            hasRemoteAudio ? '原声音频' : '语音播放'
+          }</span>
+          <div class="row-gap">
+            ${hasRemoteAudio ? '<button id="btn-listening-back5" class="icon-pill" type="button">-5s</button><button id="btn-listening-fwd5" class="icon-pill" type="button">+5s</button>' : ''}
+            <button id="btn-listening-rate" class="icon-pill" type="button">${Number(ui.listeningRate || 1).toFixed(1)}x</button>
+            ${!graded ? `<button id="btn-listening-script" class="icon-pill ${ui.listeningShowScript ? 'active-pill' : ''}" type="button">${ui.listeningShowScript ? '🙈 隐原文' : '👁 原文'}</button>` : ''}
+          </div>
+        </div>
+      </div>
+      ${graded ? `<div class="status-note success" style="margin-bottom:8px;">得分：${score} / ${allQuestions.length}${durText}${histSummary}</div>` : ''}
+      ${graded && wrongOnly && !sectionsHtml ? '<div class="empty-hint">🎉 听力题目全部答对！</div>' : sectionsHtml}
+      <button id="btn-submit-listening" class="primary-btn full-btn" style="margin-top:12px;">${graded ? '重新作答' : '提交核对'}</button>`;
+
+    const bindAudioUi = (audioEl) => {
+      const syncAudioBar = () => {
+        const seek = $('listening-seek');
+        const tEl = $('listening-time');
+        const pBtn = $('btn-listening-play');
+        if (!seek || !tEl || !audioEl) return;
+        const dur = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : 100;
+        seek.max = String(Math.floor(dur));
+        seek.value = String(Math.floor(audioEl.currentTime || 0));
+        tEl.textContent = `${formatSecMMSS(audioEl.currentTime || 0)}/${formatSecMMSS(audioEl.duration || 0)}`;
+        if (pBtn) pBtn.textContent = audioEl.paused ? '▶' : '⏸';
+      };
+      audioEl.ontimeupdate = syncAudioBar;
+      audioEl.onloadedmetadata = syncAudioBar;
+      audioEl.onended = () => syncAudioBar();
+      syncAudioBar();
+    };
+
+    const ensureAudioElement = (srcUrl) => {
+      if (ui.listeningPlayingCues || ui.isSpeakingArticle || ui.speakingParaIdx !== null) {
+        stopSpeaking();
+        ui.listeningPlayingCues = false;
+      }
+      if (!ui.listeningAudio) {
+        ui.listeningAudio = new Audio();
+      }
+      if (ui.listeningAudioBoundUrl !== srcUrl && srcUrl) {
+        ui.listeningAudioBoundUrl = srcUrl;
+        ui.listeningAudio.src = srcUrl;
+      }
+      ui.listeningAudio.playbackRate = ui.listeningRate || 1.0;
+      bindAudioUi(ui.listeningAudio);
+      return ui.listeningAudio;
+    };
+
+    if (hasRemoteAudio) {
+      ensureAudioElement(ui.listeningAudioSrc);
+    } else {
+      updateListeningCueUI();
+    }
+
+    $('btn-listening-play')?.addEventListener('click', () => {
+      if (ui.listeningAudioSrc) {
+        const au = ensureAudioElement(ui.listeningAudioSrc);
+        if (au.paused) {
+          au.play().catch((err) => showToast(`音频播放失败: ${err.message}`, 3200));
+        } else {
+          au.pause();
+        }
+        $('btn-listening-play').textContent = au.paused ? '▶' : '⏸';
+      } else if (ui.listeningPlayingCues) {
+        stopListeningPlayback();
+        updateListeningCueUI();
+      } else {
+        playListeningCuesFrom(Math.max(0, ui.listeningCueIdx));
+      }
+    });
+
+    $('listening-seek')?.addEventListener('input', (e) => {
+      const val = Number(e.target.value || 0);
+      if (ui.listeningAudioSrc && ui.listeningAudio) {
+        ui.listeningAudio.currentTime = val;
+      } else if (cues.length) {
+        playListeningCuesFrom(val);
+      }
+    });
+
+    $('btn-listening-back5')?.addEventListener('click', () => {
+      if (ui.listeningAudio) ui.listeningAudio.currentTime = Math.max(0, (ui.listeningAudio.currentTime || 0) - 5);
+    });
+    $('btn-listening-fwd5')?.addEventListener('click', () => {
+      if (ui.listeningAudio) ui.listeningAudio.currentTime = (ui.listeningAudio.currentTime || 0) + 5;
+    });
+
+    $('btn-listening-rate')?.addEventListener('click', () => {
+      const rates = [0.8, 1.0, 1.2];
+      const next = rates[(rates.findIndex((r) => Math.abs(r - (ui.listeningRate || 1.0)) < 0.05) + 1) % rates.length];
+      ui.listeningRate = next;
+      if (ui.listeningAudio) ui.listeningAudio.playbackRate = next;
+      $('btn-listening-rate').textContent = `${next.toFixed(1)}x`;
+      if (ui.listeningPlayingCues) {
+        playListeningCuesFrom(Math.max(0, ui.listeningCueIdx));
+      }
+    });
+
+    $('btn-listening-script')?.addEventListener('click', () => {
+      ui.listeningShowScript = !ui.listeningShowScript;
+      renderReadTab();
+    });
+
+    container.querySelectorAll('[data-sec-play]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sIdx = Number(btn.dataset.secPlay);
+        const sec = sections[sIdx];
+        const src = sec?.audio_url || topAudioUrl;
+        if (!src) return;
+        ui.listeningAudioSrc = src;
+        const au = ensureAudioElement(src);
+        if (Number.isFinite(Number(sec?.start_sec))) {
+          au.currentTime = Number(sec.start_sec);
+        } else {
+          au.currentTime = 0;
+        }
+        au.play().catch((err) => showToast(`音频播放失败: ${err.message}`, 3200));
+        $('btn-listening-play').textContent = '⏸';
+      });
+    });
+
+    container.querySelectorAll('[data-cue-play]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        ui.listeningAudioSrc = '';
+        playListeningCuesFrom(Number(btn.dataset.cuePlay || 0));
+      });
+    });
+
+    container.querySelectorAll('[data-speak-q]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (ui.listeningAudio && !ui.listeningAudio.paused) ui.listeningAudio.pause();
+        ui.listeningPlayingCues = false;
+        speakText(btn.dataset.speakQ, state.settings.ttsAccent || 'us', null, ui.listeningRate || 1.0);
+      });
+    });
+
+    container.querySelectorAll('.listening-script-box .target-word, .listening-script-box .plain-word').forEach((el) => {
+      el.addEventListener('click', () => openWordGloss(el.dataset.word));
+    });
+
+    if (!graded) {
+      container.querySelectorAll('.q-opt').forEach((el) => {
+        el.addEventListener('click', () => {
+          ui.quizUserAnswers[stateKey] = { ...ans, [el.dataset.qid]: el.dataset.letter };
+          persistQuizProgress();
+          renderReadTab();
+        });
+      });
+    }
+
+    $('btn-submit-listening').addEventListener('click', async () => {
+      stopListeningPlayback();
+      if (graded) {
+        ui.quizGraded[stateKey] = false;
+        ui.quizUserAnswers[stateKey] = {};
+        setQuizWrongOnly(stateKey, false);
+        persistQuizProgress();
+      } else {
+        ui.quizGraded[stateKey] = true;
+        await saveAttempt(article.id, 'listening', score, allQuestions.length);
+        persistQuizProgress();
+      }
+      renderReadTab();
+    });
   } else if (ui.activeQuizType === 'translation') {
+    const isEnToCn =
+      qData.direction === 'en_to_cn' ||
+      Array.isArray(qData.english_sentences) ||
+      Boolean(qData.english_prompt);
     const userText = ans.text || '';
     const refShown = Boolean(ans.showRef);
     const aiFeedback = ans.aiFeedback || null;
+    const enSents = Array.isArray(qData.english_sentences) ? qData.english_sentences : [];
+    const cnSents = Array.isArray(qData.chinese_sentences) ? qData.chinese_sentences : [];
+    const effectiveCnPrompt =
+      qData.chinese_prompt ||
+      (cnSents.length ? cnSents.map((s) => s.zh || s.text || '').join('') : '') ||
+      (!isEnToCn && article.paragraphs?.length ? article.paragraphs.join('\n') : '');
+    const effectiveRefTrans = qData.reference_translation || qData.reference || '';
+    const maxTransScore = examProf.transScoreMax || 15;
+
+    const enSourceBlock = isEnToCn
+      ? (enSents.length
+          ? enSents
+              .map(
+                (s, i) => {
+                  const refLine = s.ref_cn || s.zh || '';
+                  return `
+              <div class="en-trans-card">
+                <div style="font-family:Georgia,serif;font-size:14.5px;line-height:1.65;"><strong>(${s.id || i + 1})</strong> ${escapeHtml(s.en)}</div>
+                ${
+                  refShown && refLine
+                    ? `<div class="q-explain" style="margin-top:6px;"><strong>参考译文：</strong>${escapeHtml(refLine)}${
+                        s.explanation ? `<br/><span class="meta-text">${escapeHtml(s.explanation)}</span>` : ''
+                      }</div>`
+                    : ''
+                }
+              </div>`;
+                }
+              )
+              .join('')
+          : `<p style="background:var(--bg);padding:10px 12px;border-radius:10px;font-family:Georgia,serif;margin-top:0;">${escapeHtml(qData.english_prompt || effectiveCnPrompt)}</p>`)
+      : `<div style="background:var(--surface-soft);padding:10px 12px;border-radius:10px;margin-bottom:10px;line-height:1.7;">${
+          cnSents.length
+            ? cnSents.map((s, i) => `<div style="margin-bottom:4px;"><span class="meta-text">(${s.id || i + 1})</span> ${escapeHtml(s.zh || '')}</div>`).join('')
+            : escapeHtml(effectiveCnPrompt)
+        }</div>`;
 
     container.innerHTML = `
-      <p style="background:var(--bg);padding:10px 12px;border-radius:10px;margin-top:0;">${escapeHtml(qData.chinese_prompt || '')}</p>
+      ${isEnToCn && qData.chinese_prompt ? `<p class="meta-text" style="margin-top:0;">${escapeHtml(qData.chinese_prompt)}</p>` : ''}
+      ${enSourceBlock}
       ${qData.key_words?.length ? `<p class="meta-text">核心词：${qData.key_words.map(escapeHtml).join(' · ')}</p>` : ''}
-      <textarea id="trans-user-input" rows="5" class="clean-input" placeholder="输入英文翻译...">${escapeHtml(userText)}</textarea>
+      <textarea id="trans-user-input" rows="5" class="clean-input" placeholder="${isEnToCn ? '请按题号依次输入中文翻译...' : '输入英文翻译...'}">${escapeHtml(userText)}</textarea>
       <div class="row-gap" style="margin-top:10px;">
         <button id="btn-toggle-ref-trans" class="outline-btn flex-1">${refShown ? '隐藏参考' : '参考译文'}</button>
         <button id="btn-ai-grade-trans" class="primary-btn flex-1">AI 评分</button>
       </div>
       <div id="trans-grade-status" class="status-note hidden"></div>
       ${
-        refShown
-          ? `<div class="q-explain" style="margin-top:10px;"><strong>参考译文：</strong>${escapeHtml(qData.reference_translation || '')}${
+        refShown && effectiveRefTrans
+          ? `<div class="q-explain" style="margin-top:10px;"><strong>参考译文：</strong>${escapeHtml(effectiveRefTrans)}${
               qData.scoring_points?.length ? `<br/><br/><strong>要点：</strong><br/>${qData.scoring_points.map(escapeHtml).join('<br/>')}` : ''
             }</div>`
           : ''
       }
       ${
         aiFeedback
-          ? `<div class="q-explain" style="margin-top:10px;"><strong>AI 评分：${aiFeedback.score}/${aiFeedback.max_score || 15}</strong><br/>${escapeHtml(
+          ? `<div class="q-explain" style="margin-top:10px;"><strong>AI 评分：${aiFeedback.score}/${aiFeedback.max_score || maxTransScore}</strong><br/>${escapeHtml(
               aiFeedback.comment || ''
             )}<br/><strong>建议：</strong>${(aiFeedback.improvements || []).map(escapeHtml).join('；')}<br/><strong>润色：</strong>${escapeHtml(
               aiFeedback.polished || ''
@@ -1954,11 +3047,18 @@ function renderQuiz(article) {
       const st = $('trans-grade-status');
       setStatus(st, '正在评分...');
       try {
+        const srcText = enSents.length
+          ? enSents.map((s, i) => `(${s.id || i + 1}) ${s.en}`).join('\n')
+          : qData.english_prompt || effectiveCnPrompt;
+        const refAll = effectiveRefTrans || enSents.map((s, i) => `(${s.id || i + 1}) ${s.ref_cn || s.zh || ''}`).join('\n');
         const fb = await gradeTranslationWithLLM(state.settings, {
-          chinesePrompt: qData.chinese_prompt,
-          referenceTranslation: qData.reference_translation,
+          chinesePrompt: effectiveCnPrompt,
+          englishSource: srcText,
+          referenceTranslation: refAll,
           userTranslation: txt,
           targetWords: qData.key_words || [],
+          direction: isEnToCn ? 'en_to_cn' : 'cn_to_en',
+          examType: article.exam_type || 'cet4',
         });
         ui.quizUserAnswers[stateKey] = { ...ans, text: txt, showRef: true, aiFeedback: fb };
         persistQuizProgress();
@@ -1968,35 +3068,57 @@ function renderQuiz(article) {
       }
     });
   } else if (ui.activeQuizType === 'writing') {
+    const firstWq = Array.isArray(qData.questions) ? qData.questions[0] : null;
+    const writePromptText = qData.prompt_cn || firstWq?.stem || (article.paragraphs || []).join('\n\n') || '';
+    const writeRefEssay = qData.reference_essay || firstWq?.answer || '';
+    const writeTitle =
+      qData.title && qData.title !== '写作'
+        ? qData.title
+        : (article.paper_section || `${examProf.short}短文写作`);
     const userEssay = ans.essay || '';
     const photoUrl = ans.photoUrl || '';
     const autoGrade = ans.autoGrade !== false;
+    const refShown = Boolean(ans.showRefEssay);
     const fb = ans.aiFeedback || null;
     const targets = qData.target_words || (article.target_words || []).slice(0, 6);
     const essayLower = userEssay.toLowerCase();
     const wordCount = userEssay.trim() ? userEssay.trim().split(/\s+/).length : 0;
+    const maxWriteScore = examProf.writingScoreMax || 15;
 
     container.innerHTML = `
-      <p style="background:var(--surface-soft);padding:10px 12px;border-radius:10px;margin-top:0;">
-        <strong>${escapeHtml(qData.title || '四级短文写作')}</strong><br/>
-        ${escapeHtml(qData.prompt_cn || '')}
-      </p>
-      <div class="word-cloud" style="margin-bottom:8px;">
+      <div style="background:var(--surface-soft);padding:10px 12px;border-radius:10px;margin-bottom:10px;line-height:1.65;">
+        <strong>${escapeHtml(writeTitle)}</strong><br/>
+        <span style="white-space:pre-wrap;">${escapeHtml(writePromptText)}</span>
+      </div>
+      ${
+        targets.length
+          ? `<div class="word-cloud" style="margin-bottom:8px;">
         ${targets
           .map((w) => {
             const hit = new RegExp(`\\b${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(essayLower);
             return `<span class="cov-chip ${hit ? 'cov-used' : 'cov-missed'}">${escapeHtml(w)}</span>`;
           })
           .join('')}
-      </div>
+      </div>`
+          : ''
+      }
       <div class="writing-photo-bar">
         <button id="btn-writing-photo" class="outline-btn sm" type="button">📷 拍照/选图识字</button>
+        ${(writeRefEssay || qData.sample_outline) ? `<button id="btn-toggle-ref-essay" class="outline-btn sm" type="button">${refShown ? '隐藏范文' : '📖 提纲/范文'}</button>` : ''}
         <label class="meta-text" style="display:flex;align-items:center;gap:4px;cursor:pointer;">
           <input id="chk-ocr-autograde" type="checkbox" ${autoGrade ? 'checked' : ''} style="width:auto;margin:0;" />
           识别后自动批改
         </label>
         <input id="writing-photo-input" type="file" accept="image/*" class="hidden" />
       </div>
+      ${
+        refShown && (writeRefEssay || qData.sample_outline)
+          ? `<div class="q-explain" style="margin-bottom:8px;">
+              ${qData.sample_outline ? `<div><strong>写作思路：</strong>${escapeHtml(qData.sample_outline)}</div>` : ''}
+              ${writeRefEssay ? `<div style="margin-top:6px;white-space:pre-wrap;font-family:Georgia,serif;"><strong>参考范文：</strong>\n${escapeHtml(writeRefEssay)}</div>` : ''}
+            </div>`
+          : ''
+      }
       ${photoUrl ? `<img id="writing-photo-preview" class="writing-thumb" src="${photoUrl}" alt="手写作文预览" />` : ''}
       <textarea id="writing-user-input" rows="7" class="clean-input" placeholder="输入英文短文，或点上方「📷 拍照/选图识字」直接识别手写作文...">${escapeHtml(userEssay)}</textarea>
       <div class="block-head" style="margin:8px 0 0;">
@@ -2007,7 +3129,7 @@ function renderQuiz(article) {
       ${
         fb
           ? `<div class="q-explain" style="margin-top:10px;">
-              <strong>AI 评分：${fb.score}/${fb.max_score || 15}</strong><br/>
+              <strong>AI 评分：${fb.score}/${fb.max_score || maxWriteScore}</strong><br/>
               ${escapeHtml(fb.comment || '')}<br/>
               ${fb.suggestions?.length ? `<strong>修改建议：</strong>${fb.suggestions.map(escapeHtml).join('；')}<br/>` : ''}
               ${fb.polished ? `<strong>高分润色：</strong><br/>${escapeHtml(fb.polished)}` : ''}
@@ -2019,9 +3141,10 @@ function renderQuiz(article) {
       const st = $('writing-grade-status');
       setStatus(st, 'AI 阅卷老师正在评分...');
       const res = await gradeWritingWithLLM(state.settings, {
-        promptCn: `${qData.title || ''} - ${qData.prompt_cn || ''}`,
+        promptCn: `${writeTitle} - ${writePromptText}`,
         targetWords: targets,
         userEssay: txtToGrade,
+        examType: article.exam_type || 'cet4',
       });
       state.quizStats = state.quizStats || { answered: 0, correct: 0, writingDone: 0 };
       state.quizStats.writingDone = (state.quizStats.writingDone || 0) + 1;
@@ -2036,6 +3159,15 @@ function renderQuiz(article) {
     };
 
     const saveEssayDraft = debounce(() => persistQuizProgress(), 350);
+    $('btn-toggle-ref-essay')?.addEventListener('click', () => {
+      ui.quizUserAnswers[stateKey] = {
+        ...(ui.quizUserAnswers[stateKey] || ans),
+        essay: $('writing-user-input')?.value ?? userEssay,
+        showRefEssay: !refShown,
+      };
+      persistQuizProgress();
+      renderReadTab();
+    });
     $('writing-user-input').addEventListener('input', (e) => {
       ui.quizUserAnswers[stateKey] = { ...(ui.quizUserAnswers[stateKey] || ans), essay: e.target.value };
       const wc = e.target.value.trim() ? e.target.value.trim().split(/\s+/).length : 0;
@@ -2163,7 +3295,7 @@ async function renderDictResults(query) {
       quickEl.innerHTML = hist.length
         ? `<div class="block-head" style="margin-bottom:2px;"><span class="meta-text">最近查词</span><button id="btn-clear-dict-hist" class="link-btn" style="font-size:12px;">清空</button></div>
            <div class="dict-chip-row">${hist.map((w) => `<button type="button" class="dict-chip" data-hw="${escapeHtml(w)}">${escapeHtml(w)}</button>`).join('')}</div>`
-        : `<div class="meta-text">提示：支持直接搜英文或中文，也可用首页「📚 离线词书抽词」按四六级/考研出题。</div>`;
+        : '';
       quickEl.querySelectorAll('[data-hw]').forEach((b) => {
         b.addEventListener('click', () => openWordGloss(b.dataset.hw));
       });
@@ -2217,6 +3349,35 @@ function openDictModal(initialQuery = '') {
   setTimeout(() => inp.focus(), 80);
 }
 
+function removeArticlesAndCleanupState(idList = [], packId = '') {
+  const idSet = new Set(idList.map(Number));
+  state.articles = (state.articles || []).filter((a) => !idSet.has(a.id));
+  for (const id of idSet) {
+    ui.libSelectedIds.delete(id);
+    if (state.attempts) delete state.attempts[id];
+    if (state.quizProgress) {
+      const prefix = `${id}:`;
+      for (const k of Object.keys(state.quizProgress)) {
+        if (k.startsWith(prefix)) delete state.quizProgress[k];
+      }
+    }
+  }
+  if (state.downloadedPacks) {
+    if (packId && state.downloadedPacks[packId]) {
+      delete state.downloadedPacks[packId];
+    } else {
+      for (const [pid, rec] of Object.entries(state.downloadedPacks)) {
+        const remain = (rec?.articleIds || []).filter((aid) => state.articles.some((a) => a.id === aid));
+        if (!remain.length) delete state.downloadedPacks[pid];
+        else rec.articleIds = remain;
+      }
+    }
+  }
+  if (!state.articles.some((a) => a.id === ui.currentArticleId)) {
+    ui.currentArticleId = state.articles[0]?.id || null;
+  }
+}
+
 function openLibraryModal() {
   document.querySelectorAll('#lib-filter-tabs .seg-btn').forEach((b) => {
     b.classList.toggle('active', b.dataset.lf === ui.libFilter);
@@ -2229,84 +3390,169 @@ function openLibraryModal() {
   $('lib-batch-bar')?.classList.toggle('hidden', !ui.libBatchMode);
 
   const q = (ui.libSearch || '').trim().toLowerCase();
+  const downloadedPacks = state.downloadedPacks || {};
   const filtered = (state.articles || []).filter((a) => {
     const lbl = a.date_range_label || '';
+    const exam = a.exam_type || 'cet4';
     const isOffline = lbl.startsWith('离线抽词');
     const isSpecial = lbl.includes('错词') || lbl.includes('拍照');
+    if (ui.libFilter === 'past' && !a.is_past_paper) return false;
+    if (ui.libFilter === 'kaoyan' && exam !== 'kaoyan1' && exam !== 'kaoyan2') return false;
+    if (ui.libFilter === 'cet6' && exam !== 'cet6') return false;
+    if (ui.libFilter === 'cet4' && exam !== 'cet4') return false;
     if (ui.libFilter === 'offline' && !isOffline) return false;
-    if (ui.libFilter === 'special' && !isSpecial) return false;
-    if (ui.libFilter === 'maimemo' && (isOffline || isSpecial)) return false;
+    if (ui.libFilter === 'maimemo' && (isOffline || isSpecial || a.is_past_paper)) return false;
     if (!q) return true;
+    const packTitle = (a.cloud_pack_id ? downloadedPacks[a.cloud_pack_id]?.title : '') || a.cloud_pack_title || '';
     return (
       (a.title || '').toLowerCase().includes(q) ||
+      packTitle.toLowerCase().includes(q) ||
       (a.subtitle_cn || '').toLowerCase().includes(q) ||
       (a.topic || '').toLowerCase().includes(q) ||
+      String(a.paper_year || '').includes(q) ||
       (a.target_words || []).some((w) => w.toLowerCase().includes(q))
     );
   });
 
-  $('library-count').textContent = `${filtered.length}/${state.articles.length} 篇`;
+  const allEntries = groupArticlesIntoLibraryEntries(state.articles || [], downloadedPacks);
+  const entries = groupArticlesIntoLibraryEntries(filtered, downloadedPacks);
+
+  const selectedSetCount = entries.filter((en) => en.items.some((it) => ui.libSelectedIds.has(it.id))).length;
+  $('library-count').textContent = `${entries.length}/${allEntries.length} 套·篇`;
   const delBtn = $('btn-lib-del-selected');
-  if (delBtn) delBtn.textContent = `🗑 删除选中 (${ui.libSelectedIds.size})`;
+  if (delBtn) delBtn.textContent = `🗑 删除选中 (${selectedSetCount || ui.libSelectedIds.size})`;
 
   const listEl = $('library-list');
-  if (!filtered.length) {
-    listEl.innerHTML = `<div class="empty-hint">${state.articles.length ? '未找到匹配的文章' : '暂无保存的文章'}</div>`;
+  if (!entries.length) {
+    listEl.innerHTML = `<div class="empty-hint">${state.articles.length ? '未找到匹配的套卷或文章' : '暂无保存的套卷'}</div>`;
   } else {
     const winLabel = { '1d': '1天', '3d': '3天', '7d': '7天', '30d': '30天' };
-    listEl.innerHTML = filtered
-      .map((a) => {
-        const pct = a.target_words.length ? Math.round((a.used_words.length / a.target_words.length) * 100) : 0;
-        const checked = ui.libSelectedIds.has(a.id);
+    const sections = [];
+    const secMap = new Map();
+    for (const en of entries) {
+      const secKey = en.year > 0 ? `y:${en.year}` : 'custom';
+      let sec = secMap.get(secKey);
+      if (!sec) {
+        sec = {
+          key: secKey,
+          label: en.year > 0 ? `${en.year} 年` : 'AI 生成 / 自主精读',
+          entries: [],
+        };
+        secMap.set(secKey, sec);
+        sections.push(sec);
+      }
+      sec.entries.push(en);
+    }
+
+    const renderEntryCard = (en) => {
+      const idsAttr = en.items.map((x) => x.id).join(',');
+      const allChecked = en.items.length > 0 && en.items.every((x) => ui.libSelectedIds.has(x.id));
+      const prof = getExamProfile(en.exam_type || 'cet4');
+      if (en.kind === 'pack') {
+        const rightPill = en.year > 0 ? `${en.year}年` : '真题套卷';
+        const listenTag = en.hasListening ? ' · 含听力' : '';
         return `
-          <div class="library-item" data-id="${a.id}">
+          <div class="library-item" data-ids="${idsAttr}" data-pack-id="${escapeHtml(en.packId)}" data-entry-key="${escapeHtml(en.key)}">
             <div class="block-head" style="margin-bottom:4px;">
               <div class="row-gap" style="min-width:0;">
-                ${ui.libBatchMode ? `<input type="checkbox" class="lib-chk" data-id="${a.id}" ${checked ? 'checked' : ''} style="width:17px;height:17px;accent-color:var(--accent);flex-shrink:0;" />` : ''}
-                <strong style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(a.title)}</strong>
+                ${ui.libBatchMode ? `<input type="checkbox" class="lib-chk" ${allChecked ? 'checked' : ''} style="width:17px;height:17px;accent-color:var(--accent);flex-shrink:0;" />` : ''}
+                <span class="exam-badge is-past">${escapeHtml(prof.short)}真题</span>
+                <strong style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(en.title)}</strong>
               </div>
-              <span class="pill pill-gray">${winLabel[a.window_mode] || a.window_mode}</span>
+              <span class="pill pill-gray">${escapeHtml(rightPill)}</span>
             </div>
-            <div class="meta-text" style="margin-bottom:8px;">${escapeHtml(a.date_range_label)} · 覆盖 ${a.used_words.length}/${a.target_words.length} (${pct}%)</div>
+            <div class="meta-text" style="margin-bottom:8px;">共 ${en.items.length} 部分${listenTag}</div>
             <div class="row-gap">
               <button class="primary-btn sm flex-1" data-act="open">阅读</button>
               <button class="outline-btn sm flex-1" data-act="quiz">刷题</button>
               <button class="outline-btn sm" data-act="del">删除</button>
             </div>
           </div>`;
-      })
+      }
+      const a = en.items[0];
+      const pct = a.target_words.length ? Math.round((a.used_words.length / a.target_words.length) * 100) : 0;
+      const covMeta = a.target_words.length ? ` · 覆盖 ${a.used_words.length}/${a.target_words.length} (${pct}%)` : '';
+      return `
+        <div class="library-item" data-ids="${a.id}" data-pack-id="" data-entry-key="${escapeHtml(en.key)}">
+          <div class="block-head" style="margin-bottom:4px;">
+            <div class="row-gap" style="min-width:0;">
+              ${ui.libBatchMode ? `<input type="checkbox" class="lib-chk" ${allChecked ? 'checked' : ''} style="width:17px;height:17px;accent-color:var(--accent);flex-shrink:0;" />` : ''}
+              <span class="exam-badge ${a.is_past_paper ? 'is-past' : ''}">${escapeHtml(prof.short)}${a.is_past_paper ? '真题' : ''}</span>
+              <strong style="overflow:hidden;text-overflow:ellipsis;">${escapeHtml(a.title)}</strong>
+            </div>
+            <span class="pill pill-gray">${escapeHtml(winLabel[a.window_mode] || a.window_mode)}</span>
+          </div>
+          <div class="meta-text" style="margin-bottom:8px;">${escapeHtml(a.date_range_label)}${covMeta}</div>
+          <div class="row-gap">
+            <button class="primary-btn sm flex-1" data-act="open">阅读</button>
+            <button class="outline-btn sm flex-1" data-act="quiz">刷题</button>
+            <button class="outline-btn sm" data-act="del">删除</button>
+          </div>
+        </div>`;
+    };
+
+    const showYearHeader = sections.length > 1 || (sections[0] && sections[0].key !== 'custom');
+    listEl.innerHTML = sections
+      .map(
+        (sec) => `
+        <div class="lib-year-group">
+          ${showYearHeader ? `<div class="lib-year-header"><span>${escapeHtml(sec.label)}</span><span class="meta-text">${sec.entries.length} ${sec.key === 'custom' ? '篇' : '套'}</span></div>` : ''}
+          ${sec.entries.map(renderEntryCard).join('')}
+        </div>`
+      )
       .join('');
 
-    listEl.querySelectorAll('.lib-chk').forEach((chk) => {
-      chk.addEventListener('change', () => {
-        const id = Number(chk.dataset.id);
-        if (chk.checked) ui.libSelectedIds.add(id);
-        else ui.libSelectedIds.delete(id);
-        if (delBtn) delBtn.textContent = `🗑 删除选中 (${ui.libSelectedIds.size})`;
-      });
-    });
-
+    const entryMap = new Map(entries.map((en) => [en.key, en]));
     listEl.querySelectorAll('.library-item').forEach((card) => {
-      const id = Number(card.dataset.id);
-      card.querySelector('[data-act="open"]').addEventListener('click', () => {
-        ui.currentArticleId = id;
+      const en = entryMap.get(card.dataset.entryKey);
+      if (!en) return;
+      const itemIds = en.items.map((x) => x.id);
+
+      const chk = card.querySelector('.lib-chk');
+      if (chk) {
+        chk.addEventListener('change', () => {
+          if (chk.checked) itemIds.forEach((id) => ui.libSelectedIds.add(id));
+          else itemIds.forEach((id) => ui.libSelectedIds.delete(id));
+          const cnt = entries.filter((x) => x.items.some((it) => ui.libSelectedIds.has(it.id))).length;
+          if (delBtn) delBtn.textContent = `🗑 删除选中 (${cnt})`;
+        });
+      }
+
+      card.querySelector('[data-act="open"]')?.addEventListener('click', () => {
+        saveCurrentScrollPos();
+        flushActiveQuizProgress(true);
+        const curInside = en.items.find((x) => x.id === ui.currentArticleId);
+        const target =
+          curInside ||
+          en.items.find((x) => !x.questions?.listening && !x.questions?.writing && !x.questions?.translation) ||
+          en.items[0];
+        if (!target) return;
+        ui.currentArticleId = target.id;
         ui.readSubMode = 'article';
+        ui.activeQuizType = pickDefaultQuizTypeForArticle(target);
         $('library-modal').classList.add('hidden');
         switchTab('read');
       });
-      card.querySelector('[data-act="quiz"]').addEventListener('click', () => {
-        ui.currentArticleId = id;
+
+      card.querySelector('[data-act="quiz"]')?.addEventListener('click', () => {
+        saveCurrentScrollPos();
+        flushActiveQuizProgress(true);
+        const curInside = en.items.find((x) => x.id === ui.currentArticleId);
+        const target = curInside || en.items[0];
+        if (!target) return;
+        ui.currentArticleId = target.id;
         ui.readSubMode = 'quiz';
+        ui.activeQuizType = pickDefaultQuizTypeForArticle(target);
         $('library-modal').classList.add('hidden');
         switchTab('read');
       });
-      card.querySelector('[data-act="del"]').addEventListener('click', async () => {
-        state.articles = state.articles.filter((a) => a.id !== id);
-        ui.libSelectedIds.delete(id);
-        if (state.attempts) delete state.attempts[id];
-        if (ui.currentArticleId === id) {
-          ui.currentArticleId = state.articles[0]?.id || null;
+
+      card.querySelector('[data-act="del"]')?.addEventListener('click', async () => {
+        if (en.items.length > 1) {
+          const ok = await askConfirm('删除整套真题', `确定从书架移除《${en.title}》（共 ${en.items.length} 部分）吗？`);
+          if (!ok) return;
         }
+        removeArticlesAndCleanupState(itemIds, en.packId);
         await saveState(state);
         openLibraryModal();
         renderReadTab();
@@ -2797,6 +4043,16 @@ function renderSettings() {
   $('set-llm-model').value = state.settings.llmModel || '';
   $('set-llm-vision-model').value = state.settings.llmVisionModel || '';
   $('me-article-count').textContent = `${state.articles.length} 篇`;
+  const cloudCntEl = $('me-cloud-count');
+  if (cloudCntEl) {
+    const cachedCount = Object.keys(state.downloadedPacks || {}).length;
+    const totalCloud = ui.cloudCatalog?.packs?.length || 0;
+    cloudCntEl.textContent = totalCloud
+      ? `共 ${totalCloud} 套 · 已下 ${cachedCount} 套`
+      : cachedCount
+      ? `已下 ${cachedCount} 套`
+      : '';
+  }
 
   // Discreet API status pill (no URLs/tokens shown)
   const mmOk = Boolean(state.settings.maimemoToken?.trim());
@@ -2844,10 +4100,222 @@ function renderSettings() {
   const notifStatusEl = $('notif-perm-status');
   if (notifStatusEl) {
     const granted = isNativeNotificationGranted();
-    notifStatusEl.textContent = granted
-      ? '通知权限：已授权（建议在系统设置锁定后台防杀）'
-      : '通知权限：未开启（无法收到定时同步提醒）';
+    notifStatusEl.textContent = granted ? '通知权限：已授权' : '通知权限：未开启';
   }
+}
+
+function renderCloudModal() {
+  document.querySelectorAll('#cloud-exam-tabs .seg-btn').forEach((b) => {
+    b.classList.toggle('active', b.dataset.ce === ui.cloudExamFilter);
+  });
+
+  const banner = $('cloud-server-banner');
+  const listEl = $('cloud-pack-list');
+  if (ui.cloudLoading && !ui.cloudCatalog) {
+    banner.textContent = '正在加载云端题库...';
+    banner.className = 'status-note';
+    banner.classList.remove('hidden');
+    listEl.innerHTML = '<div class="empty-hint">加载中...</div>';
+    return;
+  }
+
+  if (ui.cloudError) {
+    banner.textContent = ui.cloudCatalog ? `刷新失败：${ui.cloudError}` : `加载失败：${ui.cloudError}`;
+    banner.className = 'status-note error';
+    banner.classList.remove('hidden');
+  } else if (ui.cloudLoading) {
+    banner.textContent = '正在同步最新目录...';
+    banner.className = 'status-note';
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+
+  const packs = ui.cloudCatalog?.packs || [];
+  const cq = (ui.cloudSearch || '').trim().toLowerCase();
+  const filtered = packs.filter((p) => {
+    if (ui.cloudExamFilter !== 'all' && p.exam_type !== ui.cloudExamFilter) return false;
+    if (!cq) return true;
+    return (
+      (p.title || '').toLowerCase().includes(cq) ||
+      (p.subtitle || '').toLowerCase().includes(cq) ||
+      String(p.year || '').includes(cq) ||
+      (p.tags || []).some((t) => t.toLowerCase().includes(cq))
+    );
+  });
+
+  const loadAllBtn = $('btn-cloud-load-all');
+  if (loadAllBtn) {
+    loadAllBtn.textContent = filtered.length ? `载入 (${filtered.length}套)` : '载入全部';
+    loadAllBtn.disabled = !filtered.length;
+  }
+
+  if (!filtered.length) {
+    listEl.innerHTML = '<div class="empty-hint">未找到匹配的套卷</div>';
+    return;
+  }
+
+  const downloaded = state.downloadedPacks || {};
+  listEl.innerHTML = filtered
+    .map((p) => {
+      const prof = getExamProfile(p.exam_type);
+      const localRec = downloaded[p.id];
+      const hasLocalArticles =
+        localRec?.articleIds?.length && localRec.articleIds.some((id) => state.articles.some((a) => a.id === id));
+      const needsUpdate = hasLocalArticles && Number(p.version || 1) > Number(localRec.version || 1);
+      const sizePart = p.size_kb ? ` · ${p.size_kb} KB` : '';
+      return `
+        <div class="cloud-pack-card" data-pack-id="${escapeHtml(p.id)}">
+          <div class="block-head" style="margin-bottom:2px;">
+            <div class="row-gap" style="min-width:0;">
+              <span class="exam-badge is-past">${escapeHtml(prof.short)}</span>
+              <strong>${escapeHtml(p.title)}</strong>
+            </div>
+            <span class="pill ${hasLocalArticles ? (needsUpdate ? 'pill-red' : 'pill-green') : 'pill-gray'}">${
+              hasLocalArticles ? (needsUpdate ? `有更新 v${p.version}` : '已入书架') : `v${p.version}`
+            }</span>
+          </div>
+          ${p.subtitle ? `<div class="meta-text">${escapeHtml(p.subtitle)}</div>` : ''}
+          <div class="cloud-pack-meta">
+            ${p.year ? `<span>${p.year}套卷</span>` : ''}
+            <span>共 ${p.article_count} 篇/部分${sizePart}</span>
+            ${(p.tags || []).slice(0, 3).map((t) => `<span class="pill pill-gray">${escapeHtml(t)}</span>`).join('')}
+          </div>
+          <div class="row-gap">
+            ${
+              hasLocalArticles
+                ? `<button class="primary-btn sm flex-1" data-cact="open">打开做题</button>
+                   <button class="outline-btn sm" data-cact="download">${needsUpdate ? '更新套卷' : '重新载入'}</button>`
+                : `<button class="primary-btn sm flex-1" data-cact="download">⚡ 载入并做题</button>`
+            }
+          </div>
+        </div>`;
+    })
+    .join('');
+
+  listEl.querySelectorAll('.cloud-pack-card').forEach((card) => {
+    const pid = card.dataset.packId;
+    const packMeta = packs.find((x) => x.id === pid);
+    if (!packMeta) return;
+
+    card.querySelector('[data-cact="open"]')?.addEventListener('click', () => {
+      const rec = state.downloadedPacks?.[pid];
+      const targetArt = (rec?.articleIds || [])
+        .map((id) => state.articles.find((a) => a.id === id))
+        .find(Boolean);
+      if (!targetArt) {
+        handleCloudPackDownload(packMeta);
+        return;
+      }
+      flushActiveQuizProgress(true);
+      ui.currentArticleId = targetArt.id;
+      ui.readSubMode = pickDefaultSubModeForArticle(targetArt);
+      ui.activeQuizType = pickDefaultQuizTypeForArticle(targetArt);
+      $('cloud-modal').classList.add('hidden');
+      switchTab('read');
+    });
+
+    card.querySelector('[data-cact="download"]')?.addEventListener('click', () => {
+      handleCloudPackDownload(packMeta);
+    });
+  });
+}
+
+async function refreshCloudCatalog() {
+  const customUrl = state.settings.cloudServerUrl || '';
+  ui.cloudLoading = true;
+  ui.cloudError = '';
+  renderCloudModal();
+  try {
+    ui.cloudCatalog = await fetchCloudCatalog(customUrl);
+  } catch (err) {
+    ui.cloudError = sanitizeEndpointText(err.message || '网络异常') || '目录加载失败';
+  } finally {
+    ui.cloudLoading = false;
+    renderCloudModal();
+    if (ui.activeTab === 'me') renderSettings();
+  }
+}
+
+async function handleCloudPackDownload(packMeta) {
+  showToast(`正在载入《${packMeta.title}》...`, 3000);
+  try {
+    const baseUrl =
+      ui.cloudCatalog?.baseUrl ?? (await getEffectiveCloudBaseUrl(state.settings.cloudServerUrl));
+    const parsed = await downloadAndParsePack({ baseUrl, packMeta });
+    const res = mergeCloudPackIntoState(state, parsed);
+    await saveState(state);
+    renderCloudModal();
+    renderSettings();
+    const openArt = state.articles.find((a) => a.id === res.firstArticleId);
+    if (openArt) {
+      flushActiveQuizProgress(true);
+      ui.currentArticleId = openArt.id;
+      ui.readSubMode = pickDefaultSubModeForArticle(openArt);
+      ui.activeQuizType = pickDefaultQuizTypeForArticle(openArt);
+      $('cloud-modal').classList.add('hidden');
+      switchTab('read');
+    }
+    showToast(`已载入 ${res.totalCount} 篇，全量离线可用`, 2200);
+  } catch (err) {
+    showToast(`载入失败: ${sanitizeEndpointText(err.message)}`, 4000);
+  }
+}
+
+async function handleLoadAllCloudPacks() {
+  try {
+    const customUrl = state.settings.cloudServerUrl || '';
+    const catalog = ui.cloudCatalog || (await fetchCloudCatalog(customUrl));
+    ui.cloudCatalog = catalog;
+    const cq = (ui.cloudSearch || '').trim().toLowerCase();
+    const listToLoad = (catalog.packs || []).filter((p) => {
+      if (ui.cloudExamFilter !== 'all' && p.exam_type !== ui.cloudExamFilter) return false;
+      if (!cq) return true;
+      return (
+        (p.title || '').toLowerCase().includes(cq) ||
+        (p.subtitle || '').toLowerCase().includes(cq) ||
+        String(p.year || '').includes(cq)
+      );
+    });
+    if (!listToLoad.length) return showToast('当前筛选没有可载入的套卷');
+    if (listToLoad.length > 20) {
+      const ok = await askConfirm(
+        '批量载入云端真题',
+        `当前共匹配 ${listToLoad.length} 套云端真题，批量下载约需几秒，确定全部载入离线书架吗？`
+      );
+      if (!ok) return;
+    }
+
+    showToast(`正在载入 ${listToLoad.length} 套真题到书架...`, 4000);
+    let totalLoaded = 0;
+    const chunkSize = 6;
+    for (let i = 0; i < listToLoad.length; i += chunkSize) {
+      const chunk = listToLoad.slice(i, i + chunkSize);
+      const parsedList = await Promise.all(
+        chunk.map((p) => downloadAndParsePack({ baseUrl: catalog.baseUrl, packMeta: p }))
+      );
+      for (const parsed of parsedList) {
+        const res = mergeCloudPackIntoState(state, parsed);
+        totalLoaded += res.totalCount;
+      }
+    }
+    await saveState(state);
+    if (!ui.currentArticleId && state.articles[0]) {
+      ui.currentArticleId = state.articles[0].id;
+      ui.activeQuizType = pickDefaultQuizTypeForArticle(state.articles[0]);
+    }
+    renderCloudModal();
+    renderSettings();
+    renderReadTab();
+    showToast(`已载入 ${listToLoad.length} 套（共 ${totalLoaded} 篇/部分）到书架`, 2600);
+  } catch (err) {
+    showToast(`批量载入失败: ${sanitizeEndpointText(err.message)}`, 4000);
+  }
+}
+
+function openCloudModal() {
+  $('cloud-modal').classList.remove('hidden');
+  refreshCloudCatalog();
 }
 
 function bindEvents() {
@@ -2999,7 +4467,8 @@ function bindEvents() {
       return;
     }
     $('offline-tag-modal').classList.add('hidden');
-    openGenerateSheet({ words, label: `离线抽词·${tag}` });
+    const tagExamMap = { 六级: 'cet6', 考研: 'kaoyan1', 四级: 'cet4' };
+    openGenerateSheet({ words, label: `离线抽词·${tag}`, examType: tagExamMap[tag] || 'cet4' });
   });
 
   $('btn-open-vocab-mgr').addEventListener('click', () => openVocabManager('wrong'));
@@ -3133,9 +4602,46 @@ function bindEvents() {
   // Dictation modal & Synonyms extraction & Library search/filter/batch
   $('btn-open-dictation').addEventListener('click', () => startDictationPractice(null));
   $('btn-quiz-wrong-only').addEventListener('click', () => {
-    ui.quizWrongOnly = !ui.quizWrongOnly;
+    const art = getActiveArticle();
+    if (!art) return;
+    const key = `${art.id}:${ui.activeQuizType}`;
+    setQuizWrongOnly(key, !isQuizWrongOnly(key));
     renderReadTab();
   });
+  $('btn-quiz-prev-art').addEventListener('click', () => navigateQuizArticle(-1));
+  $('btn-quiz-next-art').addEventListener('click', () => navigateQuizArticle(1));
+  $('quiz-article-pill').addEventListener('click', openLibraryModal);
+  bindHorizontalSwipe($('quiz-content'), (dir) => navigateQuizStep(dir));
+  bindHorizontalSwipe($('quiz-article-bar'), (dir) => navigateQuizArticle(dir));
+  bindHorizontalSwipe($('subview-article'), (dir) => {
+    if (dir > 0) switchReadSubMode('quiz', 1);
+    else navigateQuizArticle(-1, null, 'article');
+  });
+  bindHorizontalSwipe($('read-mode-sticky'), (dir) => {
+    if (dir > 0 && ui.readSubMode === 'article') switchReadSubMode('quiz', 1);
+    else if (dir < 0 && ui.readSubMode === 'quiz') switchReadSubMode('article', -1);
+  });
+
+  syncTopbarHeightVar();
+  window.addEventListener('resize', syncTopbarHeightVar);
+  let lastScrollY = window.scrollY || 0;
+  window.addEventListener(
+    'scroll',
+    () => {
+      const y = window.scrollY || 0;
+      const dy = y - lastScrollY;
+      lastScrollY = y;
+      if (Date.now() < (ui._ignoreScrollChromeUntil || 0)) {
+        return;
+      }
+      if (y <= 60 || dy < -3) {
+        showFloatingChrome();
+      } else if (dy > 10 && y > 110) {
+        document.body.classList.add('chrome-hidden');
+      }
+    },
+    { passive: true }
+  );
   $('btn-open-notif-settings').addEventListener('click', () => {
     if (!openNativeNotificationSettings()) {
       showToast('请在手机 APK 的系统设置中开启通知并关闭省电限制');
@@ -3185,7 +4691,11 @@ function bindEvents() {
   });
   $('btn-lib-select-all').addEventListener('click', () => {
     document.querySelectorAll('#library-list .library-item').forEach((card) => {
-      ui.libSelectedIds.add(Number(card.dataset.id));
+      const raw = card.dataset.ids || card.dataset.id || '';
+      raw.split(',').forEach((s) => {
+        const id = Number(s.trim());
+        if (id) ui.libSelectedIds.add(id);
+      });
     });
     openLibraryModal();
   });
@@ -3207,17 +4717,10 @@ function bindEvents() {
     if (art) renderQuiz(art);
   });
   $('btn-lib-del-selected').addEventListener('click', async () => {
-    if (!ui.libSelectedIds.size) return showToast('请先勾选要删除的文章');
-    const ok = await askConfirm('批量删除文章', `确定永久删除选中的 ${ui.libSelectedIds.size} 篇文章吗？`);
+    if (!ui.libSelectedIds.size) return showToast('请先勾选要删除的套卷或文章');
+    const ok = await askConfirm('批量删除', `确定永久删除选中的 ${ui.libSelectedIds.size} 个部分吗？`);
     if (!ok) return;
-    state.articles = state.articles.filter((a) => !ui.libSelectedIds.has(a.id));
-    for (const id of ui.libSelectedIds) {
-      if (state.attempts) delete state.attempts[id];
-    }
-    if (!state.articles.some((a) => a.id === ui.currentArticleId)) {
-      ui.currentArticleId = state.articles[0]?.id || null;
-    }
-    ui.libSelectedIds.clear();
+    removeArticlesAndCleanupState(Array.from(ui.libSelectedIds));
     ui.libBatchMode = false;
     await saveState(state);
     openLibraryModal();
@@ -3252,6 +4755,36 @@ function bindEvents() {
     debouncedDictSearch(e.target.value);
   });
 
+  $('btn-empty-open-cloud')?.addEventListener('click', openCloudModal);
+  $('btn-open-cloud')?.addEventListener('click', openCloudModal);
+  $('btn-open-cloud-demo')?.addEventListener('click', openCloudModal);
+  $('btn-lib-open-cloud')?.addEventListener('click', () => {
+    $('library-modal').classList.add('hidden');
+    openCloudModal();
+  });
+  $('btn-close-cloud')?.addEventListener('click', () => $('cloud-modal').classList.add('hidden'));
+  $('cloud-modal')?.addEventListener('click', (e) => {
+    if (e.target.id === 'cloud-modal') $('cloud-modal').classList.add('hidden');
+  });
+  const debouncedCloudSearch = debounce((val) => {
+    ui.cloudSearch = val;
+    renderCloudModal();
+  }, 120);
+  $('cloud-search-input')?.addEventListener('input', (e) => debouncedCloudSearch(e.target.value));
+  $('cloud-exam-tabs')?.querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      ui.cloudExamFilter = btn.dataset.ce || 'all';
+      renderCloudModal();
+    });
+  });
+  $('btn-cloud-load-all')?.addEventListener('click', handleLoadAllCloudPacks);
+  $('gen-exam-type')?.addEventListener('change', async (e) => {
+    const nextExam = e.target.value || 'cet4';
+    state.settings.examTrack = nextExam;
+    syncGeneratorExamPreset(nextExam);
+    await saveState(state);
+  });
+
   $('btn-empty-pick-words').addEventListener('click', () => switchTab('words'));
   $('btn-empty-open-lib').addEventListener('click', openLibraryModal);
   $('btn-open-library').addEventListener('click', openLibraryModal);
@@ -3260,21 +4793,12 @@ function bindEvents() {
 
   $('read-mode-tabs').querySelectorAll('.seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
-      ui.readSubMode = btn.dataset.mode;
-      renderReadTab();
+      switchReadSubMode(btn.dataset.mode);
     });
   });
 
   $('btn-jump-quiz').addEventListener('click', () => {
-    ui.readSubMode = 'quiz';
-    renderReadTab();
-  });
-
-  $('quiz-type-tabs').querySelectorAll('.seg-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      ui.activeQuizType = btn.dataset.qtype;
-      renderReadTab();
-    });
+    switchReadSubMode('quiz', 1);
   });
 
   $('btn-manual-prompt').addEventListener('click', () => {
@@ -3306,6 +4830,7 @@ function bindEvents() {
         windowMode: params.windowMode,
         dateRangeLabel: params.dateRangeLabel,
         difficulty: params.difficulty,
+        examType: params.examType,
         targetWords: params.words,
         source: 'manual',
       });
@@ -3639,18 +5164,22 @@ function bindEvents() {
 
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-      stopQuizTimer();
-    } else if (ui.activeTab === 'read' && ui.readSubMode === 'quiz') {
-      renderReadTab();
+      pauseQuizTimerOnAway();
+    } else if (ui.activeTab === 'read') {
+      resumeQuizTimerOnRead();
+      if (ui.readSubMode === 'quiz') renderReadTab();
     }
   });
   window.__onAppBackground = () => {
-    stopQuizTimer();
+    pauseQuizTimerOnAway();
   };
 }
 
 function applyLoadedStatePreferences() {
   ui.currentArticleId = state.articles[0]?.id || null;
+  if (state.articles[0]) {
+    ui.activeQuizType = pickDefaultQuizTypeForArticle(state.articles[0]);
+  }
   ui.fontSizePx = Number(state.settings.fontSizePx || 17);
   ui.maxWords = Number(state.settings.preferredMaxWords || 65);
   ui.wordSortMode = state.settings.wordSortMode || 'priority';
@@ -3664,6 +5193,16 @@ async function init() {
   bindEvents();
   state = await loadStateAsync();
   applyLoadedStatePreferences();
+
+  resolveDefaultCloudUrl()
+    .then(async (resolved) => {
+      if (state.settings.cloudServerUrl && normalizeCloudBaseUrl(state.settings.cloudServerUrl) === resolved) {
+        state.settings.cloudServerUrl = '';
+        await saveState(state);
+        renderSettings();
+      }
+    })
+    .catch(() => {});
 
   const bgSnaps = consumeNativeBackgroundSnapshots();
   if (mergeBackgroundSnapshots(state, bgSnaps)) {

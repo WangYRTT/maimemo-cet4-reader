@@ -78,7 +78,7 @@
           </div>
 
           <div class="mm-search-bar">
-            <input id="word-search" type="search" class="clean-input" placeholder="搜单词（点圆圈勾选 · × 设为熟词）" />
+            <input id="word-search" type="search" class="clean-input" placeholder="搜单词" />
             <select id="word-sort-select" class="clean-select" style="width:74px;" title="排序方式">
               <option value="priority">推荐</option>
               <option value="alpha">A-Z</option>
@@ -93,6 +93,7 @@
             </select>
           </div>
           <div class="quick-tool-strip">
+            <button id="btn-open-cloud" class="mini-chip-btn" type="button">📚 题库中心</button>
             <button id="btn-open-photo-vocab" class="mini-chip-btn" type="button">📷 拍照加词</button>
             <button id="btn-offline-pick" class="mini-chip-btn" type="button">📚 离线抽词</button>
             <button id="btn-open-vocab-mgr" class="mini-chip-btn" type="button">🗂 错词·熟词·好句</button>
@@ -117,29 +118,30 @@
       <!-- TAB 2: READ & QUIZ -->
       <section id="tab-read" class="tab-panel">
         <div id="read-empty" class="clean-block empty-hint-box">
-          <p>还没有生成文章。从「词库」挑好单词，一键生成四级精读短文。</p>
-          <div class="row-gap" style="justify-content:center;">
-            <button id="btn-empty-pick-words" class="primary-btn">去选词生成</button>
+          <p>还没有文章或套卷，可在「词库」生成或打开云端题库。</p>
+          <div class="row-gap" style="justify-content:center;flex-wrap:wrap;">
+            <button id="btn-empty-open-cloud" class="primary-btn">📚 题库中心</button>
+            <button id="btn-empty-pick-words" class="outline-btn">去选词生成</button>
             <button id="btn-empty-open-lib" class="outline-btn">打开书架</button>
           </div>
         </div>
 
         <div id="read-workspace" class="hidden">
-          <div class="mode-bar">
+          <div id="read-mode-sticky" class="read-mode-sticky">
             <div class="segmented-2" id="read-mode-tabs">
               <button class="seg-btn active" data-mode="article">精读文章</button>
-              <button class="seg-btn" data-mode="quiz">四级练习</button>
+              <button class="seg-btn" data-mode="quiz">配套刷题</button>
             </div>
-            <div class="reader-tools" id="reader-tools">
-              <button id="btn-tts-rate" class="icon-pill">1.0x</button>
-              <button id="btn-tts-article" class="icon-pill">🔊 朗读</button>
-              <button id="btn-blind-listen" class="icon-pill" title="盲听练习">🙈 盲听</button>
-              <button id="btn-open-dictation" class="icon-pill" title="听音拼写">✍️ 听写</button>
-              <button id="btn-hl-mode" class="icon-pill" title="切换高亮模式">亮:全</button>
-              <button id="btn-toggle-trans" class="icon-pill">译</button>
-              <button id="btn-font-dec" class="icon-pill">A-</button>
-              <button id="btn-font-inc" class="icon-pill">A+</button>
-            </div>
+          </div>
+          <div class="reader-tools" id="reader-tools" style="margin-bottom:10px;">
+            <button id="btn-tts-rate" class="icon-pill">1.0x</button>
+            <button id="btn-tts-article" class="icon-pill">🔊 朗读</button>
+            <button id="btn-blind-listen" class="icon-pill" title="盲听练习">🙈 盲听</button>
+            <button id="btn-open-dictation" class="icon-pill" title="听音拼写">✍️ 听写</button>
+            <button id="btn-hl-mode" class="icon-pill" title="切换高亮模式">亮:全</button>
+            <button id="btn-toggle-trans" class="icon-pill">译</button>
+            <button id="btn-font-dec" class="icon-pill">A-</button>
+            <button id="btn-font-inc" class="icon-pill">A+</button>
           </div>
 
           <!-- SUBVIEW: ARTICLE -->
@@ -171,7 +173,7 @@
 
             <details class="coverage-details" id="synonyms-details">
               <summary>
-                <span>🔁 四级高频同义替换积累</span>
+                <span>🔁 高频同义替换积累</span>
                 <span id="synonyms-summary-mini" class="meta-text">点击展开</span>
               </summary>
               <div id="synonyms-list" style="margin-top:10px;"></div>
@@ -180,13 +182,21 @@
             </details>
 
             <div class="art-footer-actions">
-              <button id="btn-jump-quiz" class="primary-btn flex-1">去做配套四级题 →</button>
+              <button id="btn-jump-quiz" class="primary-btn flex-1">去做配套练习 →</button>
               <button id="btn-export-md" class="outline-btn">导出</button>
             </div>
           </div>
 
           <!-- SUBVIEW: QUIZ -->
           <div id="subview-quiz" class="hidden">
+            <div id="quiz-article-bar" class="quiz-article-bar">
+              <button id="btn-quiz-prev-art" class="icon-pill" type="button" aria-label="上一篇文章">‹ 上篇</button>
+              <button id="quiz-article-pill" class="quiz-article-pill" type="button" title="点击打开书架 / 左右滑切换文章">
+                <span id="quiz-article-idx" class="pill pill-gray">1/1</span>
+                <span id="quiz-article-title" class="quiz-article-title">--</span>
+              </button>
+              <button id="btn-quiz-next-art" class="icon-pill" type="button" aria-label="下一篇文章">下篇 ›</button>
+            </div>
             <div class="quiz-top-strip">
               <div class="segmented seg-5" id="quiz-type-tabs">
                 <button class="seg-btn active" data-qtype="careful_reading">阅读</button>
@@ -241,6 +251,14 @@
 
         <div class="clean-block">
           <div class="block-head">
+            <h2>云端题库</h2>
+            <span id="me-cloud-count" class="meta-text"></span>
+          </div>
+          <button id="btn-open-cloud-demo" class="primary-btn full-btn" type="button">☁️ 打开云端题库</button>
+        </div>
+
+        <div class="clean-block">
+          <div class="block-head">
             <h2>外观与朗读偏好</h2>
           </div>
           <div class="grid-2">
@@ -276,12 +294,12 @@
 
         <details id="api-secrets-drawer" class="clean-block secrets-drawer">
           <summary class="secrets-summary">
-            <span>🔒 高级接口与密钥配置</span>
+            <span>🔒 高级配置</span>
             <span id="secrets-status-pill" class="pill pill-gray">未配置</span>
           </summary>
           <div class="secrets-body">
             <div class="block-head" style="margin-top:8px;">
-              <h3 style="margin:0;font-size:14px;">墨墨开放接口与定时同步</h3>
+              <h3 style="margin:0;font-size:14px;">墨墨同步</h3>
               <div class="row-gap">
                 <button id="btn-test-daily-sync" class="link-btn">测试通知</button>
                 <button id="btn-test-maimemo" class="link-btn">测试连接</button>
@@ -316,7 +334,7 @@
             <div class="gloss-divider" style="margin:12px 0;"></div>
 
             <div class="block-head">
-              <h3 style="margin:0;font-size:14px;">AI 出题与批改接口</h3>
+              <h3 style="margin:0;font-size:14px;">AI 配置</h3>
               <button id="btn-test-llm" class="link-btn">测试 AI</button>
             </div>
             <label class="field">
@@ -347,8 +365,8 @@
               <input id="set-llm-model" type="text" class="clean-input" placeholder="deepseek-chat" />
             </label>
             <label class="field">
-              <span>拍照识图视觉模型（选填，留空则沿用上方模型）</span>
-              <input id="set-llm-vision-model" type="text" class="clean-input" placeholder="如 glm-4v-flash / qwen-vl-plus / gpt-4o-mini" />
+              <span>视觉模型（选填）</span>
+              <input id="set-llm-vision-model" type="text" class="clean-input" placeholder="如 glm-4v-flash / gpt-4o-mini" />
             </label>
             <button id="btn-save-settings" class="primary-btn full-btn">保存全部配置</button>
             <div id="test-llm-result" class="status-note hidden"></div>
@@ -375,22 +393,33 @@
     <div class="bottom-sheet">
       <div class="sheet-handle"></div>
       <div class="block-head">
-        <h3>生成阅读与四级题 (<span id="gen-word-count">0</span> 词)</h3>
+        <h3>生成精读文章与练习题 (<span id="gen-word-count">0</span> 词)</h3>
         <button id="btn-close-gen" class="icon-pill">关闭</button>
       </div>
-      <label class="field">
-        <span>怎么生成</span>
-        <select id="gen-batch-mode" class="clean-input">
-          <option value="single">仅写 1 篇（用当前勾选的单词）</option>
-          <option value="all_batches">连续写完系列文章（覆盖全部单词）</option>
-        </select>
-      </label>
+      <div class="grid-2">
+        <label class="field">
+          <span>目标考试体系</span>
+          <select id="gen-exam-type" class="clean-input">
+            <option value="cet4" selected>大学四级 (CET-4)</option>
+            <option value="cet6">大学六级 (CET-6)</option>
+            <option value="kaoyan1">考研英语（一）</option>
+            <option value="kaoyan2">考研英语（二）</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>怎么生成</span>
+          <select id="gen-batch-mode" class="clean-input">
+            <option value="single">仅写 1 篇（用当前勾选）</option>
+            <option value="all_batches">连续写完系列（覆盖全部）</option>
+          </select>
+        </label>
+      </div>
       <div class="grid-2">
         <label class="field">
           <span>体裁风格</span>
           <select id="gen-difficulty" class="clean-input">
-            <option value="cet4_standard" selected>四级标准阅读</option>
-            <option value="cet4_hard">四级进阶长篇</option>
+            <option value="standard" selected>真题标准阅读</option>
+            <option value="hard">高分进阶长篇</option>
             <option value="story">故事串联记忆</option>
           </select>
         </label>
@@ -399,7 +428,8 @@
           <select id="gen-length" class="clean-input">
             <option value="350">~350 词</option>
             <option value="500" selected>~500 词</option>
-            <option value="700">~700 词</option>
+            <option value="650">~650 词</option>
+            <option value="800">~800 词</option>
           </select>
         </label>
       </div>
@@ -408,17 +438,20 @@
         <input id="gen-topic" type="text" class="clean-input" placeholder="留空自动构思最自然主题" />
       </label>
       <div class="field">
-        <span>附带四级题型</span>
+        <span>附带配套题型</span>
         <div class="qtype-pills" id="gen-qtypes">
           <label class="q-chk"><input type="checkbox" value="careful_reading" checked /> 仔细阅读</label>
-          <label class="q-chk"><input type="checkbox" value="banked_cloze" checked /> 选词填空</label>
+          <label class="q-chk"><input type="checkbox" value="banked_cloze" checked /> 15选10选词</label>
+          <label class="q-chk"><input type="checkbox" value="cloze_mc" /> 完形填空(4选1)</label>
           <label class="q-chk"><input type="checkbox" value="paragraph_matching" /> 段落匹配</label>
-          <label class="q-chk"><input type="checkbox" value="translation" /> 段落翻译</label>
-          <label class="q-chk"><input type="checkbox" value="writing" /> 短文写作</label>
+          <label class="q-chk"><input type="checkbox" value="new_type" /> 考研新题型(7选5)</label>
+          <label class="q-chk"><input type="checkbox" value="listening" /> 听力理解</label>
+          <label class="q-chk"><input type="checkbox" value="translation" /> 翻译(英/汉)</label>
+          <label class="q-chk"><input type="checkbox" value="writing" /> 写作</label>
         </div>
       </div>
       <div id="llm-warning-banner" class="status-note hidden" style="margin-bottom:10px;">
-        未填 AI Key，可先去「我的」配置，或点右侧「免Key提示词」。
+        未填 AI Key，可用右侧「免Key提示词」。
       </div>
       <div class="row-gap" style="flex-wrap:wrap;">
         <button id="btn-generate-ai" class="primary-btn flex-1" type="button">开始生成</button>
@@ -437,16 +470,20 @@
       <div class="block-head">
         <h3>词文书架 (<span id="library-count">0 篇</span>)</h3>
         <div class="row-gap">
+          <button id="btn-lib-open-cloud" class="icon-pill" type="button">☁️ 云端题库</button>
           <button id="btn-lib-batch-toggle" class="icon-pill" type="button">批量管理</button>
           <button id="btn-close-lib" class="icon-pill" type="button">关闭</button>
         </div>
       </div>
-      <input id="lib-search-input" type="search" class="clean-input" placeholder="搜标题或目标词..." style="margin-bottom:8px;" />
-      <div class="segmented" id="lib-filter-tabs" style="margin-bottom:8px;">
+      <input id="lib-search-input" type="search" class="clean-input" placeholder="搜索书架" style="margin-bottom:8px;" />
+      <div class="segmented seg-scroll" id="lib-filter-tabs" style="margin-bottom:8px;">
         <button class="seg-btn active" data-lf="all">全部</button>
-        <button class="seg-btn" data-lf="maimemo">墨墨同步</button>
-        <button class="seg-btn" data-lf="offline">离线抽词</button>
-        <button class="seg-btn" data-lf="special">错词/拍照</button>
+        <button class="seg-btn" data-lf="past">真题</button>
+        <button class="seg-btn" data-lf="kaoyan">考研</button>
+        <button class="seg-btn" data-lf="cet6">六级</button>
+        <button class="seg-btn" data-lf="cet4">四级</button>
+        <button class="seg-btn" data-lf="offline">离线</button>
+        <button class="seg-btn" data-lf="maimemo">墨墨</button>
       </div>
       <div id="lib-batch-bar" class="row-gap hidden" style="margin-bottom:8px;">
         <button id="btn-lib-select-all" class="outline-btn sm" type="button">全选</button>
@@ -558,15 +595,18 @@
   <div id="addq-modal" class="modal-backdrop hidden">
     <div class="dialog-card">
       <div class="block-head">
-        <h3>补充四级题型</h3>
+        <h3>补充配套题型</h3>
         <button id="btn-close-addq" class="icon-pill">关闭</button>
       </div>
       <div class="qtype-pills" id="addq-types" style="margin:12px 0;">
         <label class="q-chk"><input type="checkbox" value="careful_reading" /> 仔细阅读</label>
-        <label class="q-chk"><input type="checkbox" value="banked_cloze" /> 选词填空</label>
+        <label class="q-chk"><input type="checkbox" value="banked_cloze" /> 15选10选词</label>
+        <label class="q-chk"><input type="checkbox" value="cloze_mc" /> 完形填空(4选1)</label>
         <label class="q-chk"><input type="checkbox" value="paragraph_matching" /> 段落匹配</label>
-        <label class="q-chk"><input type="checkbox" value="translation" /> 段落翻译</label>
-        <label class="q-chk"><input type="checkbox" value="writing" /> 短文写作</label>
+        <label class="q-chk"><input type="checkbox" value="new_type" /> 考研新题型</label>
+        <label class="q-chk"><input type="checkbox" value="listening" /> 听力理解</label>
+        <label class="q-chk"><input type="checkbox" value="translation" /> 翻译(英/汉)</label>
+        <label class="q-chk"><input type="checkbox" value="writing" /> 写作</label>
       </div>
       <button id="btn-confirm-addq" class="primary-btn full-btn">生成并合并</button>
     </div>
@@ -597,7 +637,6 @@
         <h3>📚 离线词书抽词生成</h3>
         <button id="btn-close-offline-tag" class="icon-pill">关闭</button>
       </div>
-      <p class="meta-text" style="margin:0 0 10px;">无需连接墨墨，直接从本地 14,635 词库按等级抽词出题（自动跳过已删熟词）。</p>
       <label class="field">
         <span>选择词书等级</span>
         <select id="offline-tag-select" class="clean-input">
@@ -644,7 +683,6 @@
         <h3>📷 拍照加生词</h3>
         <button id="btn-close-photo-vocab" class="icon-pill" type="button">关闭</button>
       </div>
-      <p class="meta-text" style="margin:0 0 8px;">拍一下英文试卷、课本或笔记，自动过滤基础虚词与熟词并匹配本地音标释义。</p>
       <div class="row-gap" style="margin-bottom:8px;">
         <button id="btn-pick-photo-vocab" class="primary-btn flex-1" type="button">📷 拍照 / 选图识别生词</button>
         <input id="photo-vocab-file" type="file" accept="image/*" class="hidden" />
@@ -683,6 +721,33 @@
         </div>
       </div>
       <div id="quiz-picker-body" class="quiz-picker-grid"></div>
+    </div>
+  </div>
+
+  <!-- CLOUD EXAM PACK CENTER MODAL -->
+  <div id="cloud-modal" class="modal-backdrop hidden">
+    <div class="bottom-sheet tall-sheet">
+      <div class="sheet-handle"></div>
+      <div class="block-head">
+        <h3>☁️ 云端题库</h3>
+        <button id="btn-close-cloud" class="icon-pill" type="button">关闭</button>
+      </div>
+      <div class="cloud-search-wrap">
+        <span class="cloud-search-icon" aria-hidden="true">🔍</span>
+        <input id="cloud-search-input" type="search" class="cloud-search-input" placeholder="搜索真题" autocomplete="off" />
+      </div>
+      <div class="cloud-filter-row">
+        <div class="segmented seg-scroll flex-1" id="cloud-exam-tabs" style="margin-bottom:0;">
+          <button class="seg-btn active" data-ce="all">全部</button>
+          <button class="seg-btn" data-ce="kaoyan1">考研一</button>
+          <button class="seg-btn" data-ce="kaoyan2">考研二</button>
+          <button class="seg-btn" data-ce="cet6">六级</button>
+          <button class="seg-btn" data-ce="cet4">四级</button>
+        </div>
+        <button id="btn-cloud-load-all" class="primary-btn sm" type="button">载入全部</button>
+      </div>
+      <div id="cloud-server-banner" class="status-note hidden" style="margin-bottom:8px;"></div>
+      <div id="cloud-pack-list" class="library-list"></div>
     </div>
   </div>
 

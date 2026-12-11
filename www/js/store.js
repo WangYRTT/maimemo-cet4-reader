@@ -98,7 +98,10 @@ export function defaultState() {
       autoSyncEnabled: true,
       autoSyncHour: 22,
       autoSyncMinute: 0,
+      examTrack: 'cet4',
+      cloudServerUrl: '',
     },
+    downloadedPacks: {},
     syncMeta: {
       lastSyncAt: null,
       progressFinished: 0,
@@ -133,9 +136,13 @@ function mergeWithDefaults(parsed) {
   return {
     ...base,
     ...parsed,
-    settings: { ...base.settings, ...(parsed.settings || {}) },
+    settings: {
+      ...base.settings,
+      ...(parsed.settings || {}),
+    },
     syncMeta: { ...base.syncMeta, ...(parsed.syncMeta || {}) },
     quizStats: { ...base.quizStats, ...(parsed.quizStats || {}) },
+    downloadedPacks: { ...((parsed && parsed.downloadedPacks) || {}) },
     dailyGoal: {
       ...base.dailyGoal,
       ...(parsed.dailyGoal || {}),

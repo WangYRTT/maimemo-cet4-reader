@@ -21,8 +21,8 @@ android {
         applicationId "com.maimemo.cet4reader"
         minSdk 24
         targetSdk 34
-        versionCode 16
-        versionName "2.9.1"
+        versionCode 26
+        versionName "3.0.7"
     }
 
     signingConfigs {
